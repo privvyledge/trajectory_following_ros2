@@ -34,7 +34,8 @@ from geometry_msgs.msg import AccelWithCovarianceStamped, PoseStamped
 from trajectory_following_ros2.utils.Trajectory import Trajectory
 import trajectory_following_ros2.utils.trajectory_utils as trajectory_utils
 from trajectory_following_ros2.backends.base_solver import BaseSolver, SolverResult
-from trajectory_following_ros2.utils.mpc_weight_utils import bryson_weights
+from trajectory_following_ros2.utils.mpc_weight_utils import (
+    bryson_weights, log_weight_info, weight_matrix)
 
 try:
     OBSTACLES_AVAILABLE = True
@@ -802,14 +803,22 @@ class BaseTrajectoryTracker(Node, ABC):
         self.declare_parameter('n_inputs', 2)
         self.declare_parameter('horizon', 25)
         self.declare_parameter('prediction_time', 0.0)
-        self.declare_parameter('R', [0.1, 0.1],
-                               descriptor=ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE_ARRAY))
-        self.declare_parameter('Rd', [10.0, 100.0],
-                               descriptor=ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE_ARRAY))
-        self.declare_parameter('Q', [1.0, 1.0, 10.0, 10.0],
-                               descriptor=ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE_ARRAY))
-        self.declare_parameter('Qf', [0.04, 0.04, 0.1, 1.0],
-                               descriptor=ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE_ARRAY))
+        # Cost weights: n values = the diagonal, n*n values = a full matrix (row-major).
+        # Must be symmetric positive semidefinite (an asymmetric matrix is replaced by
+        # its symmetric part); see weight_psd_projection for indefinite input.
+        _weight_desc = ('{n} values (diagonal) or {nn} values (full {n}x{n} matrix, '
+                        'row-major); symmetric positive semidefinite.')
+        for _name, _default, _n in (('R', [0.1, 0.1], 2), ('Rd', [10.0, 100.0], 2),
+                                    ('Q', [1.0, 1.0, 10.0, 10.0], 4),
+                                    ('Qf', [0.04, 0.04, 0.1, 1.0], 4)):
+            self.declare_parameter(_name, _default, descriptor=ParameterDescriptor(
+                type=ParameterType.PARAMETER_DOUBLE_ARRAY,
+                description=_weight_desc.format(n=_n, nn=_n * _n)))
+        self.declare_parameter('weight_psd_projection', False, descriptor=ParameterDescriptor(
+            description='False: reject a weight matrix with a negative eigenvalue. True: '
+                        'replace it by the nearest PSD matrix (Frobenius norm) and warn.'))
+        self.declare_parameter('weight_psd_floor', 0.0, descriptor=ParameterDescriptor(
+            description='Eigenvalue floor (>= 0) used by weight_psd_projection.'))
         self.declare_parameter('path_topic', 'trajectory/path')
         self.declare_parameter(
             'path_qos', 'transient_local',
@@ -3236,12 +3245,38 @@ class BaseTrajectoryTracker(Node, ABC):
             self.Rd = _Rd
             self.Qf = self.Q.copy()
         else:
-            self.R = np.diag(_val('R'))
-            self.Rd = np.diag(_val('Rd'))
-            self.Q = np.diag(_val('Q'))
-            qf_vals = _val('Qf')
-            self.Qf = np.diag(qf_vals) if qf_vals is not None and len(qf_vals) \
-                else self.Q.copy()
+            # At startup, when leaving Bryson mode, or when the projection settings change
+            # (they affect every matrix), log all four interpretations; otherwise only
+            # the weights being set.
+            if not overrides or {'use_bryson_weights', 'weight_psd_projection',
+                                 'weight_psd_floor'} & set(overrides):
+                log_names = None
+            else:
+                log_names = set(overrides)
+            self.Q, self.R, self.Rd, self.Qf = self._parse_weights(_val, log_names)
+
+    def _parse_weights(self, val, log_names=None):
+        """Interpret the Q/R/Rd/Qf parameters as matrices, logging how each was read.
+
+        ``val`` maps a parameter name to its (possibly proposed) value. Raises
+        ``ValueError`` for a wrong length or (without projection) an indefinite matrix;
+        nothing is assigned, so the caller can reject the change and keep the old weights.
+        An empty Qf means "same as Q". ``log_names`` limits the interpretation log to
+        those weights (``None`` logs all four).
+        """
+        projection = bool(val('weight_psd_projection'))
+        floor = float(val('weight_psd_floor'))
+        out = {}
+        for name, n in (('Q', self.NX), ('R', self.NU), ('Rd', self.NU), ('Qf', self.NX)):
+            value = val(name)
+            if name == 'Qf' and (value is None or len(value) == 0):
+                out[name] = out['Q'].copy()
+                continue
+            out[name], info = weight_matrix(value, n, name, psd_projection=projection,
+                                            psd_floor=floor)
+            if log_names is None or name in log_names:
+                log_weight_info(self.get_logger(), info)
+        return out['Q'], out['R'], out['Rd'], out['Qf']
 
     def parameter_change_callback(self, params):
         result = SetParametersResult(successful=True)
@@ -3249,9 +3284,8 @@ class BaseTrajectoryTracker(Node, ABC):
         # once after the loop (an atomic set may change several at the same time).
         _weight_names = ('Q', 'R', 'Rd', 'Qf', 'use_bryson_weights',
                          'max_error_x', 'max_error_y', 'max_error_v', 'max_error_psi',
-                         'bryson_max_accel', 'bryson_max_steer')
-        _weight_expected_len = {'Q': self.NX, 'Qf': self.NX,
-                                'R': self.NU, 'Rd': self.NU}
+                         'bryson_max_accel', 'bryson_max_steer',
+                         'weight_psd_projection', 'weight_psd_floor')
         weight_overrides = {}
         weights_changed = False
         failure_policy_changed = False
@@ -3416,15 +3450,11 @@ class BaseTrajectoryTracker(Node, ABC):
                 self.solver_failure_zero_on_saturation = bool(param.value)
                 failure_policy_changed = True
             elif param.name in _weight_names:
-                exp = _weight_expected_len.get(param.name)
-                if exp is not None and len(param.value) != exp:
-                    success = False
-                    self.get_logger().error(
-                        f'Rejected {param.name}: expected {exp} elements, got '
-                        f'{len(param.value)}; retaining previous weights.')
-                else:
-                    weight_overrides[param.name] = param.value
-                    weights_changed = True
+                # Shape and PSD validation happens once for the whole batch below,
+                # and the outcome is logged there.
+                weight_overrides[param.name] = param.value
+                weights_changed = True
+                continue
             else:
                 success = False
             if not success:
@@ -3434,9 +3464,21 @@ class BaseTrajectoryTracker(Node, ABC):
         # A pre-set callback that returns unsuccessful vetoes the whole atomic set,
         # so only apply the recompute when every param in the batch was accepted.
         if weights_changed and result.successful:
-            self._recompute_weights(overrides=weight_overrides)
-            if self._solver is not None:
-                self._solver.set_weights(self.Q, self.R, self.Rd, self.Qf)
+            try:
+                self._recompute_weights(overrides=weight_overrides)
+            except ValueError as exc:
+                # Nothing was assigned: the previous weights stay in force.
+                result.successful = False
+                result.reason = str(exc)
+                self.get_logger().error(
+                    f'Rejected weight change: {exc} Retaining previous weights.')
+            else:
+                if self._solver is not None:
+                    self._solver.set_weights(self.Q, self.R, self.Rd, self.Qf)
+        if weights_changed:
+            changes = ', '.join(f'{k}={v}' for k, v in weight_overrides.items())
+            self.get_logger().info(
+                f'Param change: {changes} success={result.successful}')
         if (failure_policy_changed and result.successful
                 and self.solver_failure_mode == 'hold_last'
                 and self.solver_failure_hold_count == 0

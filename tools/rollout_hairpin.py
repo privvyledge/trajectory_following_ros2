@@ -24,6 +24,7 @@ import matplotlib  # noqa: E402
 matplotlib.use('Agg')
 from trajectory_following_ros2.utils.Trajectory import Trajectory  # noqa: E402
 import trajectory_following_ros2.utils.trajectory_utils as trajectory_utils  # noqa: E402
+from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix, weight_param_vector  # noqa: E402
 import trajectory_following_ros2.acados.acados_settings as ac_settings_mod  # noqa: E402
 from trajectory_following_ros2.acados.acados_settings import acados_settings  # noqa: E402
 
@@ -218,7 +219,9 @@ def step_rk4(x, u, dt):
 # ----- rollout -----
 
 
-Qd, Rdi, Qed, Rdd = np.diag(Q), np.diag(R), np.diag(Qf), np.diag(Rd)
+# Full-matrix weight parameters, column-major (the layout acados_settings generates).
+Qd, Rdi, Qed, Rdd = (weight_param_vector(weight_matrix(w, n)[0])
+                     for w, n in ((Q, 4), (R, 2), (Qf, 4), (Rd, 2)))
 x0 = np.array([X[START_IDX], Y[START_IDX], VX[START_IDX], YAW[START_IDX]])
 u_prev = np.zeros(2)
 last_good = np.zeros(2)

@@ -2,6 +2,7 @@
 
 """
 
+import logging
 import os
 import shutil
 import numpy as np
@@ -10,6 +11,9 @@ import casadi
 # from casadi.tools import *
 import do_mpc
 from trajectory_following_ros2.do_mpc.model import BicycleKinematicModel
+from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix
+
+_logger = logging.getLogger('trajectory_following_ros2.do_mpc')
 
 
 class MPC(object):
@@ -26,14 +30,10 @@ class MPC(object):
         self.model = vehicle.model
 
         self.horizon = horizon
-        self.Q = Q
-        self.R = R
-        self.Qf = Qf
-        self.Rd = Rd
-        self.Q_diag_value = np.diag(Q).copy()
-        self.R_diag_value = np.diag(R).copy()
-        self.Qf_diag_value = np.diag(Qf).copy()
-        self.Rd_diag_value = np.diag(Rd).copy()
+        self.set_weights(Q, R, Rd, Qf)
+        # Rd is baked into do-mpc's numeric set_rterm at setup, so it is fixed from here.
+        self._built_Rd = self.Rd_value.copy()
+        self.Q, self.R, self.Qf, self.Rd = self.Q_value, self.R_value, self.Qf_value, self.Rd_value
 
         self.Ts = sample_time
         self.compile = compile_mpc
@@ -186,44 +186,46 @@ class MPC(object):
 
     def tvp_fun(self, t_now):
         """Provides reference states and cost weights as time-varying parameters."""
-        Q = self.Q_diag_value
-        R = self.R_diag_value
-        Qf = self.Qf_diag_value
-        Rd = self.Rd_diag_value
         for k in range(self.horizon + 1):
             ref = self.reference_states[k]
             self.tvp_template['_tvp', k, 'x_ref'] = ref[0]
             self.tvp_template['_tvp', k, 'y_ref'] = ref[1]
             self.tvp_template['_tvp', k, 'vel_ref'] = ref[2]
             self.tvp_template['_tvp', k, 'psi_ref'] = ref[3]
-            self.tvp_template['_tvp', k, 'Q_0'] = Q[0]
-            self.tvp_template['_tvp', k, 'Q_1'] = Q[1]
-            self.tvp_template['_tvp', k, 'Q_2'] = Q[2]
-            self.tvp_template['_tvp', k, 'Q_3'] = Q[3]
-            self.tvp_template['_tvp', k, 'R_0'] = R[0]
-            self.tvp_template['_tvp', k, 'R_1'] = R[1]
-            self.tvp_template['_tvp', k, 'Qf_0'] = Qf[0]
-            self.tvp_template['_tvp', k, 'Qf_1'] = Qf[1]
-            self.tvp_template['_tvp', k, 'Qf_2'] = Qf[2]
-            self.tvp_template['_tvp', k, 'Qf_3'] = Qf[3]
-            self.tvp_template['_tvp', k, 'Rd_0'] = Rd[0]
-            self.tvp_template['_tvp', k, 'Rd_1'] = Rd[1]
+            self.tvp_template['_tvp', k, 'Q'] = self.Q_value
+            self.tvp_template['_tvp', k, 'R'] = self.R_value
+            self.tvp_template['_tvp', k, 'Qf'] = self.Qf_value
         return self.tvp_template
+
+    def set_weights(self, Q, R, Rd, Qf):
+        """Validate and store weights (any form ``weight_matrix`` accepts).
+
+        Q, R and Qf may be full matrices and are read from TVPs, so they take effect on
+        the next solve. Rd must be diagonal: do-mpc's input-rate penalty (set_rterm) takes
+        one numeric weight per input, fixed when the problem is built.
+        """
+        Q = weight_matrix(Q, 4, 'Q')[0]
+        R = weight_matrix(R, 2, 'R')[0]
+        Qf = weight_matrix(Qf, 4, 'Qf')[0]
+        Rd = weight_matrix(Rd, 2, 'Rd')[0]
+        if np.any(Rd != np.diag(np.diag(Rd))):
+            raise ValueError(
+                'do-mpc supports only a diagonal Rd: its input-rate penalty (set_rterm) takes '
+                f'one weight per input. Got Rd = {Rd.tolist()}.')
+        built = getattr(self, '_built_Rd', None)
+        if built is not None and not np.array_equal(Rd, built):
+            _logger.warning('do-mpc: Rd is fixed when the problem is built; the new Rd '
+                            f'{np.diag(Rd).tolist()} is ignored until a restart.')
+        self.Q_value, self.R_value, self.Qf_value, self.Rd_value = Q, R, Qf, Rd
 
     def objective_function_setup(self):
         # path following — weights read from TVPs so they can be updated at runtime
-        lterm = (self.model.tvp['Q_0'] * (self.model.x['pos_x'] - self.model.tvp['x_ref']) ** 2
-                 + self.model.tvp['Q_1'] * (self.model.x['pos_y'] - self.model.tvp['y_ref']) ** 2
-                 + self.model.tvp['Q_2'] * (self.model.x['vel'] - self.model.tvp['vel_ref']) ** 2
-                 + self.model.tvp['Q_3'] * (self.model.aux['psi_diff']) ** 2
-                 + self.model.tvp['R_0'] * (self.model.u['acc']) ** 2
-                 + self.model.tvp['R_1'] * (self.model.u['delta']) ** 2
-                 )  # stage/lagrange cost
-        mterm = (self.model.tvp['Qf_0'] * (self.model.x['pos_x'] - self.model.tvp['x_ref']) ** 2
-                 + self.model.tvp['Qf_1'] * (self.model.x['pos_y'] - self.model.tvp['y_ref']) ** 2
-                 + self.model.tvp['Qf_2'] * (self.model.x['vel'] - self.model.tvp['vel_ref']) ** 2
-                 + self.model.tvp['Qf_3'] * (self.model.aux['psi_diff']) ** 2
-                 )  # terminal/mayer cost
+        x, tvp = self.model.x, self.model.tvp
+        err = casadi.vertcat(x['pos_x'] - tvp['x_ref'], x['pos_y'] - tvp['y_ref'],
+                             x['vel'] - tvp['vel_ref'], self.model.aux['psi_diff'])
+        u = casadi.vertcat(self.model.u['acc'], self.model.u['delta'])
+        lterm = casadi.bilin(tvp['Q'], err, err) + casadi.bilin(tvp['R'], u, u)  # stage cost
+        mterm = casadi.bilin(tvp['Qf'], err, err)  # terminal/mayer cost
 
         # lterm = lterm + self.R[0, 0] * (self.model.u['acc'] ** 2) + \
         #         self.R[1, 1] * (self.model.u['delta'] ** 2)   # x'Qx + u'Ru
@@ -246,10 +248,9 @@ class MPC(object):
         # do-mpc's set_rterm only accepts numeric weights (int/float/ndarray) — it builds
         # the input-rate penalty at setup time, so a symbolic tvp (self.model.tvp['Rd_*'])
         # raises "Value for acc must be int, float or numpy.ndarray". Use the numeric Rd
-        # diagonal. (The tvp Rd_0/Rd_1 remain available for the objective but are unused
-        # here; Rd is therefore not hot-reloadable for the do-mpc backend.)
-        self.mpc.set_rterm(acc=float(self.Rd_diag_value[0]),
-                           delta=float(self.Rd_diag_value[1]))  # input penalty
+        # diagonal; Rd is therefore not hot-reloadable for the do-mpc backend.
+        self.mpc.set_rterm(acc=float(self.Rd_value[0, 0]),
+                           delta=float(self.Rd_value[1, 1]))  # input penalty
 
     def constraints_setup(
             self, vel_bound=None, delta_bound=None, acc_bound=None, reset=False

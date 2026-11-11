@@ -45,8 +45,16 @@ class CasAdiSolverAdapter(BaseSolver):
 
     def __init__(self, controller, use_opti: bool = False,
                  num_obstacles: int = 0, n_obstacle_states: int = 3,
-                 solver: str = 'ipopt', vel_bound: Optional[tuple] = None):
+                 solver: str = 'ipopt', vel_bound: Optional[tuple] = None,
+                 warn_coupled_weights: bool = False, logger=None,
+                 initial_weights: Optional[tuple] = None):
         self._controller = controller
+        # sqpmethod (solver_type 'quad') needs ~30x more iterations with coupled
+        # weights (measured 3 -> 92 SQP iterations at p50; acados and IPOPT unaffected).
+        self._warn_coupled_weights = warn_coupled_weights
+        self._logger = logger
+        if initial_weights is not None:
+            self._check_coupled_weights(*initial_weights)
         self._use_opti = use_opti
         self._warmstart = {}
         self._num_obstacles = num_obstacles
@@ -63,8 +71,23 @@ class CasAdiSolverAdapter(BaseSolver):
 
     def set_weights(self, Q: np.ndarray, R: np.ndarray,
                     Rd: np.ndarray, Qf: np.ndarray) -> None:
-        if not self._use_opti:
-            self._controller.set_weights(Q, R, Rd, Qf)
+        # Both formulations carry the weights as parameters, so this takes effect on
+        # the next solve without a rebuild.
+        self._controller.set_weights(Q, R, Rd, Qf)
+        self._check_coupled_weights(Q, R, Rd, Qf)
+
+    def _check_coupled_weights(self, Q, R, Rd, Qf) -> None:
+        """Warn when non-diagonal weights meet the sqpmethod path, which slows sharply."""
+        if not self._warn_coupled_weights or self._logger is None:
+            return
+        coupled = [name for name, w in (('Q', Q), ('R', R), ('Rd', Rd), ('Qf', Qf))
+                   if np.ndim(w) == 2 and np.any(w - np.diag(np.diag(w)))]
+        if coupled:
+            self._logger.warn(
+                f'Non-diagonal {"/".join(coupled)} with solver_type quad (sqpmethod): '
+                'coupled weights were measured to need ~30x more SQP iterations '
+                '(3 -> 92 at p50, p95 solve time near the 50 ms tick). acados or '
+                'solver_type nlp with ipopt solve the same weights at no extra cost.')
 
     def update_obstacles(self, obstacle_states: np.ndarray):
         self._obstacle_states = obstacle_states
@@ -351,8 +374,7 @@ class KinematicCoupledCasadi(BaseTrajectoryTracker):
             wheelbase=self.WHEELBASE,
             nx=self.NX, nu=self.NU,
             x0=self.zk, u0=self.uk,
-            Q=self.Q.diagonal(), R=self.R.diagonal(),
-            Qf=self.Qf.diagonal(), Rd=self.Rd.diagonal(),
+            Q=self.Q, R=self.R, Qf=self.Qf, Rd=self.Rd,
             vel_bound=(self.MIN_SPEED, self.MAX_SPEED),
             delta_bound=(self.MIN_STEER_ANGLE, self.MAX_STEER_ANGLE),
             acc_bound=(self.MAX_DECEL, self.MAX_ACCEL),
@@ -416,7 +438,10 @@ class KinematicCoupledCasadi(BaseTrajectoryTracker):
             num_obstacles=num_obstacles,
             n_obstacle_states=3,
             solver=solver,
-            vel_bound=(self.MIN_SPEED, self.MAX_SPEED))
+            vel_bound=(self.MIN_SPEED, self.MAX_SPEED),
+            warn_coupled_weights=(not use_opti and solver_type == 'quad'),
+            logger=self.get_logger(),
+            initial_weights=(self.Q, self.R, self.Rd, self.Qf))
 
 
 def main(args=None):

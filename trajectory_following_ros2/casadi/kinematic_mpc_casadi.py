@@ -756,12 +756,7 @@ class KinematicMPCCasadi(KinematicMPCBase):
                 )
             if self._use_symbolic_weights:
                 opt_parameters = casadi.vertcat(
-                    opt_parameters,
-                    casadi.DM(self.Q_diag_value),
-                    casadi.DM(self.R_diag_value),
-                    casadi.DM(self.Qf_diag_value),
-                    casadi.DM(self.Rd_diag_value),
-                )
+                    opt_parameters, casadi.DM(self.weight_parameter_values()))
 
             dual_variables = {}
             if self.warmstart:

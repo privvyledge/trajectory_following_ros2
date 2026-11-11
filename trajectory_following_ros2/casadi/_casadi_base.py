@@ -1,9 +1,13 @@
+import logging
 import types
 import numpy as np
 import casadi
 from abc import ABC, abstractmethod
 
 from trajectory_following_ros2.utils import trajectory_utils
+from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix, weight_param_vector
+
+_logger = logging.getLogger('trajectory_following_ros2.casadi')
 
 
 class KinematicMPCBase(ABC):
@@ -46,14 +50,14 @@ class KinematicMPCBase(ABC):
         self.horizon = horizon
         self.nx = nx
         self.nu = nu
-        self.Q = casadi.diag(Q)
-        self.R = casadi.diag(R)
-        self.Qf = casadi.diag(Qf)
-        self.Rd = casadi.diag(Rd)
-        self.Q_diag_value = np.asarray(Q, dtype=float).flatten()
-        self.R_diag_value = np.asarray(R, dtype=float).flatten()
-        self.Qf_diag_value = np.asarray(Qf, dtype=float).flatten()
-        self.Rd_diag_value = np.asarray(Rd, dtype=float).flatten()
+        # Weights: n values (diagonal), n*n values (full, row-major) or an n x n array;
+        # validated symmetric PSD. With symbolic weights these numeric matrices are the
+        # parameter values; the cost uses the symbolic copies set up in initialize_mpc.
+        self.set_weights(Q, R, Rd, Qf)
+        self.Q = casadi.DM(self.Q_value)
+        self.R = casadi.DM(self.R_value)
+        self.Qf = casadi.DM(self.Qf_value)
+        self.Rd = casadi.DM(self.Rd_value)
         self.P_u_rate = (casadi.diag(slack_weights_u_rate)
                          if slack_weights_u_rate is not None
                          else casadi.DM.zeros(self.nu, self.nu))
@@ -314,14 +318,16 @@ class KinematicMPCBase(ABC):
                 self.sl_obs_dv = self.symbol_type.sym(
                     'sl_obs_dv', self.n_obstacles, horizon + 1)
         if self._use_symbolic_weights:
-            self.Q_sym = self.symbol_type.sym('Q_diag', nx)
-            self.R_sym = self.symbol_type.sym('R_diag', nu)
-            self.Qf_sym = self.symbol_type.sym('Qf_diag', nx)
-            self.Rd_sym = self.symbol_type.sym('Rd_diag', nu)
-            self.Q = casadi.diag(self.Q_sym)
-            self.R = casadi.diag(self.R_sym)
-            self.Qf = casadi.diag(self.Qf_sym)
-            self.Rd = casadi.diag(self.Rd_sym)
+            # Full n x n weight parameters (column-major, see weight_param_vector), so a
+            # runtime switch between diagonal and coupled weights needs no rebuild.
+            self.Q_sym = self.symbol_type.sym('Q', nx * nx)
+            self.R_sym = self.symbol_type.sym('R', nu * nu)
+            self.Qf_sym = self.symbol_type.sym('Qf', nx * nx)
+            self.Rd_sym = self.symbol_type.sym('Rd', nu * nu)
+            self.Q = casadi.reshape(self.Q_sym, nx, nx)
+            self.R = casadi.reshape(self.R_sym, nu, nu)
+            self.Qf = casadi.reshape(self.Qf_sym, nx, nx)
+            self.Rd = casadi.reshape(self.Rd_sym, nu, nu)
         objective = 0.0
         constraints = []
         return mpc, objective, constraints
@@ -346,18 +352,23 @@ class KinematicMPCBase(ABC):
         """
         return casadi.atan2(casadi.sin(angle), casadi.cos(angle))
 
+    def _state_error(self, k):
+        """Tracking error at stage k, heading entry wrapped when normalize_yaw_error.
+
+        The whole vector goes through one quadratic form so a full Q/Qf also couples
+        the heading error with the others (splitting off the heading term would drop
+        those cross terms).
+        """
+        err = self.z_dv[:, k] - self.z_ref[:, k]
+        if self.normalize_yaw_error:
+            err = casadi.vertcat(err[0:3], self._wrap_angle(err[3]))
+        return err
+
     def objective_function_setup(self):
         cost = 0
         u_prev = self.u_prev
         for k in range(self.horizon):
-            if self.normalize_yaw_error:
-                cost += self._quad_form(self.z_dv[0:3, k] - self.z_ref[0:3, k],
-                                        self.Q[0:3, 0:3])
-                cost += self._quad_form(
-                    self._wrap_angle(self.z_dv[3, k] - self.z_ref[3, k]),
-                    self.Q[3, 3])
-            else:
-                cost += self._quad_form(self.z_dv[:, k] - self.z_ref[:, k], self.Q)
+            cost += self._quad_form(self._state_error(k), self.Q)
 
             cost += self._quad_form(self.u_dv[:, k], self.R)
             cost += self._quad_form(self.u_dv[:, k] - u_prev, self.Rd)
@@ -379,16 +390,7 @@ class KinematicMPCBase(ABC):
                     cost += casadi.mtimes(
                         casadi.diag(self.P_obstacle_avoidance).T, self.sl_obs_dv[:, k])
 
-        if self.normalize_yaw_error:
-            cost += self._quad_form(
-                self.z_dv[0:3, self.horizon] - self.z_ref[0:3, self.horizon],
-                self.Qf[0:3, 0:3])
-            cost += self._quad_form(
-                self._wrap_angle(self.z_dv[3, self.horizon] - self.z_ref[3, self.horizon]),
-                self.Qf[3, 3])
-        else:
-            cost += self._quad_form(
-                self.z_dv[:, self.horizon] - self.z_ref[:, self.horizon], self.Qf)
+        cost += self._quad_form(self._state_error(self.horizon), self.Qf)
         cost *= 0.5
         return cost
 
@@ -485,13 +487,27 @@ class KinematicMPCBase(ABC):
         return g_op + casadi.mtimes(Jg_op, vars_flat - op_flat)
 
     def set_weights(self, Q, R, Rd, Qf):
-        def _to_flat(w):
-            w = np.asarray(w, dtype=float)
-            return np.diag(w) if w.ndim == 2 else w.flatten()
-        self.Q_diag_value = _to_flat(Q)
-        self.R_diag_value = _to_flat(R)
-        self.Rd_diag_value = _to_flat(Rd)
-        self.Qf_diag_value = _to_flat(Qf)
+        """Validate and store new weights (see ``mpc_weight_utils.weight_matrix``).
+
+        Raises ``ValueError`` on a bad shape or an indefinite matrix; projecting an
+        indefinite matrix is the caller's choice (``base_tracker`` does it when
+        ``weight_psd_projection`` is set), not something a solver does silently.
+        """
+        values = {}
+        for name, w, n in (('Q', Q, self.nx), ('R', R, self.nu),
+                           ('Rd', Rd, self.nu), ('Qf', Qf, self.nx)):
+            values[name], info = weight_matrix(w, n, name)
+            if info.is_warning:
+                _logger.warning(info.summary())
+        self.Q_value, self.R_value = values['Q'], values['R']
+        self.Rd_value, self.Qf_value = values['Rd'], values['Qf']
+
+    def weight_parameter_values(self):
+        """Numeric weights in the order and layout of the symbolic weight parameters."""
+        return np.concatenate([weight_param_vector(self.Q_value),
+                               weight_param_vector(self.R_value),
+                               weight_param_vector(self.Qf_value),
+                               weight_param_vector(self.Rd_value)])
 
     def reset(self, z0=None):
         if z0 is None:

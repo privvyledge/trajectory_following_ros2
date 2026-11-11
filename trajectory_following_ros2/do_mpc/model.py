@@ -56,19 +56,11 @@ class BicycleKinematicModel(object):
         vel_ref = model.set_variable(var_type="_tvp", var_name="vel_ref")
         psi_ref = model.set_variable(var_type="_tvp", var_name="psi_ref")
 
-        # cost weight TVPs (runtime-updatable)
-        Q_0 = model.set_variable(var_type="_tvp", var_name="Q_0")
-        Q_1 = model.set_variable(var_type="_tvp", var_name="Q_1")
-        Q_2 = model.set_variable(var_type="_tvp", var_name="Q_2")
-        Q_3 = model.set_variable(var_type="_tvp", var_name="Q_3")
-        R_0 = model.set_variable(var_type="_tvp", var_name="R_0")
-        R_1 = model.set_variable(var_type="_tvp", var_name="R_1")
-        Qf_0 = model.set_variable(var_type="_tvp", var_name="Qf_0")
-        Qf_1 = model.set_variable(var_type="_tvp", var_name="Qf_1")
-        Qf_2 = model.set_variable(var_type="_tvp", var_name="Qf_2")
-        Qf_3 = model.set_variable(var_type="_tvp", var_name="Qf_3")
-        Rd_0 = model.set_variable(var_type="_tvp", var_name="Rd_0")
-        Rd_1 = model.set_variable(var_type="_tvp", var_name="Rd_1")
+        # cost weight TVPs (runtime-updatable). Full matrices, so the cost can couple
+        # error components; Rd is not a TVP because do-mpc's set_rterm is numeric.
+        model.set_variable(var_type="_tvp", var_name="Q", shape=(4, 4))
+        model.set_variable(var_type="_tvp", var_name="R", shape=(2, 2))
+        model.set_variable(var_type="_tvp", var_name="Qf", shape=(4, 4))
 
         # tracking errors (optimization variables):
         # Wrap to [-pi, pi] via atan2(sin, cos): CasADi's fmod follows C
@@ -118,19 +110,11 @@ class BicycleKinematicModel(object):
         vel_ref = model.set_variable(var_type="_tvp", var_name="vel_ref")
         psi_ref = model.set_variable(var_type="_tvp", var_name="psi_ref")
 
-        # cost weight TVPs (runtime-updatable)
-        Q_0 = model.set_variable(var_type="_tvp", var_name="Q_0")
-        Q_1 = model.set_variable(var_type="_tvp", var_name="Q_1")
-        Q_2 = model.set_variable(var_type="_tvp", var_name="Q_2")
-        Q_3 = model.set_variable(var_type="_tvp", var_name="Q_3")
-        R_0 = model.set_variable(var_type="_tvp", var_name="R_0")
-        R_1 = model.set_variable(var_type="_tvp", var_name="R_1")
-        Qf_0 = model.set_variable(var_type="_tvp", var_name="Qf_0")
-        Qf_1 = model.set_variable(var_type="_tvp", var_name="Qf_1")
-        Qf_2 = model.set_variable(var_type="_tvp", var_name="Qf_2")
-        Qf_3 = model.set_variable(var_type="_tvp", var_name="Qf_3")
-        Rd_0 = model.set_variable(var_type="_tvp", var_name="Rd_0")
-        Rd_1 = model.set_variable(var_type="_tvp", var_name="Rd_1")
+        # cost weight TVPs (runtime-updatable). Full matrices, so the cost can couple
+        # error components; Rd is not a TVP because do-mpc's set_rterm is numeric.
+        model.set_variable(var_type="_tvp", var_name="Q", shape=(4, 4))
+        model.set_variable(var_type="_tvp", var_name="R", shape=(2, 2))
+        model.set_variable(var_type="_tvp", var_name="Qf", shape=(4, 4))
 
         # tracking errors (optimization variables):
         # Wrap to [-pi, pi] via atan2(sin, cos); see model_setup() for why

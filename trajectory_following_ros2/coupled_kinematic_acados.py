@@ -25,6 +25,7 @@ from ament_index_python.packages import get_package_share_directory
 from trajectory_following_ros2.base_tracker import BaseTrajectoryTracker, _make_executor
 from trajectory_following_ros2.backends.base_solver import BaseSolver, SolverResult
 from trajectory_following_ros2.acados.acados_settings import acados_settings
+from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix, weight_param_vector
 
 
 def minimum_obstacle_clearance(x_sequence: np.ndarray,
@@ -136,21 +137,27 @@ class AcadosSolverAdapter(BaseSolver):
         self._budget_limited_count = 0
         self._budget_limited_last_log = 0.0
         if has_weight_params:
-            self._Q_diag = np.diag(Q) if Q is not None else np.ones(4)
-            self._R_diag = np.diag(R) if R is not None else np.ones(2)
-            self._Qe_diag = np.diag(Qe) if Qe is not None else np.ones(4)
-            self._Rd_diag = np.diag(Rd) if Rd is not None else np.ones(2)
+            self.set_weights(np.ones(4) if Q is None else Q, np.ones(2) if R is None else R,
+                             np.ones(2) if Rd is None else Rd, np.ones(4) if Qe is None else Qe)
 
     def update_obstacles(self, obstacle_states: np.ndarray) -> None:
         self._obstacle_states = obstacle_states
 
     def set_weights(self, Q: np.ndarray, R: np.ndarray,
                     Rd: np.ndarray, Qf: np.ndarray) -> None:
+        """Validate and store full weight matrices (EXTERNAL cost parameters).
+
+        Accepts the forms ``mpc_weight_utils.weight_matrix`` does. The LS cost types bake
+        ``W = blkdiag(Q, R)`` into the generated solver, so this has no effect there.
+        """
         if self._has_weight_params:
-            self._Q_diag = np.diag(Q)
-            self._R_diag = np.diag(R)
-            self._Rd_diag = np.diag(Rd)
-            self._Qe_diag = np.diag(Qf)
+            self._Q = weight_matrix(Q, 4, 'Q')[0]
+            self._R = weight_matrix(R, 2, 'R')[0]
+            self._Rd = weight_matrix(Rd, 2, 'Rd')[0]
+            self._Qe = weight_matrix(Qf, 4, 'Qf')[0]
+            self._weight_params = np.concatenate([
+                weight_param_vector(self._Q), weight_param_vector(self._R),
+                weight_param_vector(self._Qe), weight_param_vector(self._Rd)])
 
     def _obs_params(self, k: int) -> list:
         """Return the obstacle portion of the p vector for stage k."""
@@ -293,12 +300,7 @@ class AcadosSolverAdapter(BaseSolver):
             'time_tot': self._solver_stat('time_tot'),
         }
         if self._has_weight_params:
-            payload.update({
-                'Q_diag': self._Q_diag,
-                'R_diag': self._R_diag,
-                'Qe_diag': self._Qe_diag,
-                'Rd_diag': self._Rd_diag,
-            })
+            payload.update({'Q': self._Q, 'R': self._R, 'Qe': self._Qe, 'Rd': self._Rd})
 
         try:
             parent = os.path.dirname(self._failure_dump_file)
@@ -405,10 +407,7 @@ class AcadosSolverAdapter(BaseSolver):
         self._controller.constraints_set(0, 'ubx', x0)
         self._apply_input_rate_bound(u_prev)
 
-        weight_params = (
-            [*self._Q_diag, *self._R_diag, *self._Qe_diag, *self._Rd_diag]
-            if self._has_weight_params else []
-        )
+        weight_params = list(self._weight_params) if self._has_weight_params else []
 
         # Heading-error wrapping at +/-pi crossings differs by cost type:
         #   EXTERNAL / NONLINEAR_LS -> wrapped in-solver via atan2 in the cost

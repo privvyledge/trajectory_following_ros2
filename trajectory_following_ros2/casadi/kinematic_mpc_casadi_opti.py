@@ -32,6 +32,8 @@ import time
 import numpy as np
 import casadi
 
+from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix
+
 logger = logging.getLogger(__name__)
 
 
@@ -61,10 +63,9 @@ class KinematicMPCCasadiOpti(object):
         self.horizon = horizon
         self.nx = nx
         self.nu = nu
-        self.Q = casadi.diag(Q)
-        self.R = casadi.diag(R)
-        self.Qf = casadi.diag(Qf)
-        self.Rd = casadi.diag(Rd)
+        # Numeric weights (validated); initialize_mpc turns Q/R/Qf/Rd into Opti
+        # parameters carrying these values, so set_weights takes effect without a rebuild.
+        self._store_weights(Q, R, Rd, Qf)
         self.P_u_rate = casadi.diag(slack_weights_u_rate) if slack_weights_u_rate is not None else casadi.DM.zeros(self.nu, self.nu)  # >= 0,should be small, for soft constraints and large for hard constraints. 0 to disable slack
         self.V_scale_u_rate = casadi.diag(slack_scale_u_rate) if slack_scale_u_rate is not None else casadi.DM.eye(self.nu)  # should be identity in most cases
         # set the positive slack upper bound
@@ -192,6 +193,14 @@ class KinematicMPCCasadiOpti(object):
         self.y_ref = self.z_ref[:, 1]
         self.v_ref = self.z_ref[:, 2]
         self.psi_ref = self.z_ref[:, 3]
+
+        # Cost weights as parameters (full matrices) so set_weights needs no rebuild.
+        self.Q = mpc.parameter(nx, nx)
+        self.R = mpc.parameter(nu, nu)
+        self.Qf = mpc.parameter(nx, nx)
+        self.Rd = mpc.parameter(nu, nu)
+        self._mpc_for_weights = mpc
+        self._apply_weights()
 
         # Decision variables
         '''
@@ -389,6 +398,34 @@ class KinematicMPCCasadiOpti(object):
     def _quad_form(self, z, Q):
         return casadi.mtimes(z, casadi.mtimes(Q, z.T))  # z.T @ Q @ z
 
+    def _state_error(self, k, k_ref):
+        """Row error z_dv[k] - z_ref[k_ref], heading wrapped when normalize_yaw_error.
+
+        One quadratic form over the whole row, so a full Q/Qf couples the heading
+        error with the others too.
+        """
+        err = self.z_dv[k, :] - self.z_ref[k_ref, :]
+        if self.normalize_yaw_error:
+            err = casadi.horzcat(err[0, 0:3], self._wrap_angle(err[0, 3]))
+        return err
+
+    def _store_weights(self, Q, R, Rd, Qf):
+        values = {}
+        for name, w, n in (('Q', Q, self.nx), ('R', R, self.nu),
+                           ('Rd', Rd, self.nu), ('Qf', Qf, self.nx)):
+            values[name], info = weight_matrix(w, n, name)
+            if info.is_warning:
+                logger.warning(info.summary())
+        self.Q_value, self.R_value = values['Q'], values['R']
+        self.Rd_value, self.Qf_value = values['Rd'], values['Qf']
+
+    def _apply_weights(self):
+        mpc = self._mpc_for_weights
+        mpc.set_value(self.Q, self.Q_value)
+        mpc.set_value(self.R, self.R_value)
+        mpc.set_value(self.Qf, self.Qf_value)
+        mpc.set_value(self.Rd, self.Rd_value)
+
     @staticmethod
     def _wrap_angle(angle):
         """Wrap an angle (difference) to [-pi, pi]; smooth and differentiable.
@@ -408,12 +445,7 @@ class KinematicMPCCasadiOpti(object):
         cost = 0
         # tracking cost
         for i in range(self.horizon):
-            if self.normalize_yaw_error:
-                cost += self._quad_form(self.z_dv[i + 1, 0:3] - self.z_ref[i, 0:3], self.Q[0:3, 0:3])
-                cost += self._quad_form(self._wrap_angle(self.z_dv[i + 1, 3] - self.z_ref[i, 3]),
-                                        self.Q[3, 3])  # wrap heading error to [-pi, pi]
-            else:
-                cost += self._quad_form(self.z_dv[i + 1, :] - self.z_ref[i, :], self.Q)
+            cost += self._quad_form(self._state_error(i + 1, i), self.Q)
 
         # input cost.
         for i in range(self.horizon - 1):
@@ -433,11 +465,7 @@ class KinematicMPCCasadiOpti(object):
                 slack_weights = casadi.diag(self.P_u_rate)  # to convert to a column vector
                 cost += slack_weights[0] * casadi.sum1(self.sl_acc_dv) + slack_weights[1] * casadi.sum1(self.sl_delta_dv)  # slack cost
 
-        if self.normalize_yaw_error:  # terminal state
-            cost += self._quad_form(self.z_dv[self.horizon, 0:3] - self.z_ref[self.horizon - 1, 0:3], self.Qf[0:3, 0:3])
-            cost += self._quad_form(self._wrap_angle(self.z_dv[self.horizon, 3] - self.z_ref[self.horizon - 1, 3]), self.Qf[3, 3])
-        else:
-            cost += self._quad_form(self.z_dv[self.horizon, :] - self.z_ref[self.horizon - 1, :], self.Qf)
+        cost += self._quad_form(self._state_error(self.horizon, self.horizon - 1), self.Qf)
 
         cost *= 0.5
         return cost
@@ -663,13 +691,14 @@ class KinematicMPCCasadiOpti(object):
                     }
         return sol_dict
 
-    def set_weights(self, Q, R, Qf=None, Rd=None):
-        self.Q = casadi.diag(Q)
-        self.R = casadi.diag(R)
-        if Qf is not None:
-            self.Qf = casadi.diag(Qf)
-        if Rd is not None:
-            self.Rd = casadi.diag(Rd)
+    def set_weights(self, Q, R, Rd=None, Qf=None):
+        """Update the weight parameters (same argument order as ``BaseSolver``).
+
+        ``None`` keeps the current Rd / Qf.
+        """
+        self._store_weights(Q, R, self.Rd_value if Rd is None else Rd,
+                            self.Qf_value if Qf is None else Qf)
+        self._apply_weights()
 
     def reset(self, z0=None):
         if z0 is None:

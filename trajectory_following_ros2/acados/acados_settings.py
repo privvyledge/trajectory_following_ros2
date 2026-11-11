@@ -14,12 +14,16 @@ Perfomance Tips:
 
 Todo: get actuation limit values from arguments instead of hardcoding in the imported model
 """
+import json
+import os
+
 import numpy as np
 import scipy.linalg
 import casadi
 
 from acados_template import AcadosModel, AcadosOcp, AcadosOcpSolver
 from trajectory_following_ros2.acados.kinematic_model import kinematic_model
+from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix, weight_param_vector
 
 
 def obstacle_slack_penalties(n_constraints, linear_weight, quadratic_weight):
@@ -31,6 +35,31 @@ def obstacle_slack_penalties(n_constraints, linear_weight, quadratic_weight):
         'Zl': quadratic_weight * np.ones(n_constraints),
         'Zu': zeros.copy(),
     }
+
+
+def check_compiled_parameter_count(json_file, expected_np):
+    """Refuse to load a compiled solver whose parameter vector has a different length.
+
+    Without a rebuild, the existing shared library is loaded against freshly generated
+    code. If its parameter count differs (cost-weight layout, ``num_obstacles``), the
+    generated ``acados_update_params`` calls ``exit(1)`` on the first ``set(j, 'p')``,
+    which kills the process with a message that never mentions regenerating. The json
+    left by the previous generation records the count that library was compiled with.
+    A missing or unreadable json is left for acados to report.
+    """
+    if not os.path.isfile(json_file):
+        return
+    try:
+        with open(json_file) as f:
+            compiled_np = int(json.load(f)['dims']['np'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if compiled_np != int(expected_np):
+        raise RuntimeError(
+            f'The compiled acados solver ({json_file}) takes {compiled_np} parameters but '
+            f'this configuration needs {int(expected_np)}. It was built by an older code '
+            'version or a different configuration (cost-weight layout, num_obstacles). '
+            'Relaunch with generate_mpc_model:=True to rebuild it.')
 
 
 def acados_settings(Tf, N, x0=None, scale_cost=True,
@@ -100,11 +129,18 @@ def acados_settings(Tf, N, x0=None, scale_cost=True,
     _has_weight_params = (cost_module.lower() == 'external'
                           and cost_module_e.lower() == 'external')
     if _has_weight_params:
-        _Q_sym = casadi.SX.sym('Q_diag', model.x.size()[0])
-        _R_sym = casadi.SX.sym('R_diag', model.u.size()[0])
-        _Qe_sym = casadi.SX.sym('Qe_diag', model.x.size()[0])
-        _Rd_sym = casadi.SX.sym('Rd_diag', model.u.size()[0])
+        # Full n x n weight parameters (column-major, see weight_param_vector) so the
+        # cost can couple error components and runtime updates need no regeneration.
+        _nx, _nu = model.x.size()[0], model.u.size()[0]
+        _Q_sym = casadi.SX.sym('Q', _nx * _nx)
+        _R_sym = casadi.SX.sym('R', _nu * _nu)
+        _Qe_sym = casadi.SX.sym('Qe', _nx * _nx)
+        _Rd_sym = casadi.SX.sym('Rd', _nu * _nu)
         model_ac.p = casadi.vertcat(model_ac.p, _Q_sym, _R_sym, _Qe_sym, _Rd_sym)
+        _Q_mat = casadi.reshape(_Q_sym, _nx, _nx)
+        _R_mat = casadi.reshape(_R_sym, _nu, _nu)
+        _Qe_mat = casadi.reshape(_Qe_sym, _nx, _nx)
+        _Rd_mat = casadi.reshape(_Rd_sym, _nu, _nu)
 
     model_ac.name = model.name
     ocp.model = model_ac
@@ -151,6 +187,13 @@ def acados_settings(Tf, N, x0=None, scale_cost=True,
     if Rd is None:
         Rd = np.diag([1., 10.])  # (optional) for external cost only
 
+    # Any accepted form (diagonal values, full row-major values, matrix) -> validated
+    # symmetric PSD matrix; the LS cost types use them in W, EXTERNAL as parameters.
+    Q = weight_matrix(Q, nx, 'Q')[0]
+    R = weight_matrix(R, nu, 'R')[0]
+    Qe = weight_matrix(Qe, nx, 'Qe')[0]
+    Rd = weight_matrix(Rd, nu, 'Rd')[0]
+
     unscale = 1.0
     if scale_cost:
         unscale = N / Tf  # rate = 1 / dt
@@ -184,7 +227,8 @@ def acados_settings(Tf, N, x0=None, scale_cost=True,
     if _has_weight_params:
         ocp.parameter_values = np.concatenate([
             ocp.parameter_values,
-            np.diag(Q), np.diag(R), np.diag(Qe), np.diag(Rd),
+            weight_param_vector(Q), weight_param_vector(R),
+            weight_param_vector(Qe), weight_param_vector(Rd),
         ])
 
     '''
@@ -267,8 +311,9 @@ def acados_settings(Tf, N, x0=None, scale_cost=True,
         u_err = model.u - uref
         u_rate_err = model.u - u_prev  # casadi.vertcat(u_rate, casadi.diff(u_dv))  # to pack with horizon
         ocp.model.cost_expr_ext_cost = (
-            0.5 * unscale * (casadi.dot(_Q_sym * z_err, z_err) + casadi.dot(_R_sym * u_err, u_err))
-            + 0.5 * casadi.dot(_Rd_sym * u_rate_err, u_rate_err)
+            0.5 * unscale * (casadi.bilin(_Q_mat, z_err, z_err)
+                             + casadi.bilin(_R_mat, u_err, u_err))
+            + 0.5 * casadi.bilin(_Rd_mat, u_rate_err, u_rate_err)
         )
 
     else:
@@ -312,7 +357,7 @@ def acados_settings(Tf, N, x0=None, scale_cost=True,
             z_err_e[0], z_err_e[1], z_err_e[2],
             casadi.atan2(casadi.sin(z_err_e[3]), casadi.cos(z_err_e[3])),
         )
-        ocp.model.cost_expr_ext_cost_e = 0.5 / unscale * casadi.dot(_Qe_sym * z_err_e, z_err_e)
+        ocp.model.cost_expr_ext_cost_e = 0.5 / unscale * casadi.bilin(_Qe_mat, z_err_e, z_err_e)
 
     else:
         raise AttributeError(f'Invalid cost type ({cost_module_e}) specified.')
@@ -471,6 +516,9 @@ def acados_settings(Tf, N, x0=None, scale_cost=True,
 
     # create solver
     ocp.code_export_directory = code_export_directory
+    if not build:
+        # Must run before generate() overwrites the json of the compiled solver.
+        check_compiled_parameter_count(mpc_config_file, model_ac.p.size()[0])
     if with_cython:
         ocp.code_export_directory = f"{ocp.code_export_directory}_cython"
         if generate:

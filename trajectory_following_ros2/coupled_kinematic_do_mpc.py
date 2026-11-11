@@ -23,10 +23,7 @@ class DoMpcSolverAdapter(BaseSolver):
 
     def set_weights(self, Q: np.ndarray, R: np.ndarray,
                     Rd: np.ndarray, Qf: np.ndarray) -> None:
-        self._controller.Q_diag_value = np.diag(Q)
-        self._controller.R_diag_value = np.diag(R)
-        self._controller.Rd_diag_value = np.diag(Rd)
-        self._controller.Qf_diag_value = np.diag(Qf)
+        self._controller.set_weights(Q, R, Rd, Qf)
 
     def solve(self, x0: np.ndarray, xref: np.ndarray,
               u_prev: np.ndarray) -> SolverResult:
