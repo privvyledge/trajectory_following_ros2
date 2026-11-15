@@ -50,7 +50,9 @@ class CasAdiSolverAdapter(BaseSolver):
                  initial_weights: Optional[tuple] = None):
         self._controller = controller
         # sqpmethod (solver_type 'quad') needs ~30x more iterations with coupled
-        # weights (measured 3 -> 92 SQP iterations at p50; acados and IPOPT unaffected).
+        # weights unless the controller lifted its cost, which it does only when it was
+        # built with coupled weights (measured 3 -> 92 SQP iterations at p50 unlifted;
+        # acados and IPOPT unaffected).
         self._warn_coupled_weights = warn_coupled_weights
         self._logger = logger
         if initial_weights is not None:
@@ -80,14 +82,18 @@ class CasAdiSolverAdapter(BaseSolver):
         """Warn when non-diagonal weights meet the sqpmethod path, which slows sharply."""
         if not self._warn_coupled_weights or self._logger is None:
             return
+        if getattr(self._controller, '_lift_cost', False) is True:
+            return
         coupled = [name for name, w in (('Q', Q), ('R', R), ('Rd', Rd), ('Qf', Qf))
                    if np.ndim(w) == 2 and np.any(w - np.diag(np.diag(w)))]
         if coupled:
             self._logger.warn(
                 f'Non-diagonal {"/".join(coupled)} with solver_type quad (sqpmethod): '
                 'coupled weights were measured to need ~30x more SQP iterations '
-                '(3 -> 92 at p50, p95 solve time near the 50 ms tick). acados or '
-                'solver_type nlp with ipopt solve the same weights at no extra cost.')
+                '(3 -> 92 at p50, p95 solve time near the 50 ms tick) because this '
+                'solver was built with diagonal weights, so its cost is not lifted. '
+                'Start the node with the coupled weights to lift it, or use acados or '
+                'solver_type nlp with ipopt.')
 
     def update_obstacles(self, obstacle_states: np.ndarray):
         self._obstacle_states = obstacle_states

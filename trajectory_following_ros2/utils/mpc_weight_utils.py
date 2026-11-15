@@ -137,6 +137,47 @@ def weight_param_vector(m):
     return np.asarray(m, dtype=float).flatten(order='F')
 
 
+def weight_factor(m):
+    """Return ``L`` with ``m == L @ L.T`` for a symmetric positive-semidefinite weight.
+
+    Uses the eigen square root rather than Cholesky so singular weights (a zero
+    terminal cost, a rank-deficient coupling) factor too. A diagonal weight gives the
+    diagonal ``sqrt`` exactly.
+    """
+    m = np.asarray(m, dtype=float)
+    if is_diagonal(m):
+        return np.diag(np.sqrt(np.clip(np.diag(m), 0.0, None)))
+    lam, v = np.linalg.eigh(0.5 * (m + m.T))
+    return v * np.sqrt(np.clip(lam, 0.0, None))
+
+
+def weight_split(m):
+    """Split a positive-semidefinite weight as ``m == diag(d) + L @ L.T``.
+
+    ``d`` keeps the largest uniform share of the diagonal that leaves the remainder
+    positive semidefinite: ``d = c * diag(m)`` with ``c`` the smallest eigenvalue of the
+    correlation matrix ``diag(m)^-1/2 m diag(m)^-1/2`` (``c = 1`` for a diagonal weight,
+    so ``L = 0``). Returns ``(d, L)``.
+    """
+    m = np.asarray(m, dtype=float)
+    m = 0.5 * (m + m.T)
+    dg = np.clip(np.diag(m), 0.0, None)
+    pos = dg > 0.0
+    c = 1.0
+    if pos.any():
+        s = 1.0 / np.sqrt(dg[pos])
+        corr = m[np.ix_(pos, pos)] * np.outer(s, s)
+        c = float(np.clip(np.linalg.eigvalsh(corr)[0], 0.0, 1.0))
+    d = c * dg
+    return d, weight_factor(m - np.diag(d))
+
+
+def is_diagonal(m):
+    """True when a weight matrix has no non-zero off-diagonal entry."""
+    m = np.asarray(m, dtype=float)
+    return not np.any(m - np.diag(np.diag(m)))
+
+
 def log_weight_info(logger, info):
     """Log a :class:`WeightInfo` at INFO, or WARN when it changed or coupled anything.
 

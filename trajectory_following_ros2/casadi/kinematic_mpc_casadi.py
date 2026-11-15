@@ -83,8 +83,12 @@ class KinematicMPCCasadi(KinematicMPCBase):
                  num_obstacles=0, collision_avoidance_scheme='euclidean',
                  ego_radius=None, safe_distance=0.5, ego_disc_offsets=None,
                  slack_weights_obstacle_avoidance=None,
-                 slack_upper_bound_obstacle_avoidance=None):
+                 slack_upper_bound_obstacle_avoidance=None,
+                 lift_coupled_weights=True):
         # consumed by _build_vehicle_model / setup_solver (called inside super().__init__)
+        # Lift the cost on the sqpmethod path when a weight is coupled (see
+        # KinematicMPCBase._setup_cost_lifting).
+        self._lift_coupled_weights = bool(lift_coupled_weights)
         self.discrete_model_type = discrete_model_type
         self.discrete_integration_method = discrete_integration_method
         # Directory for JIT codegen artifacts (jit_tmp.c + tmp_*.o/.so). None/empty
@@ -424,6 +428,23 @@ class KinematicMPCCasadi(KinematicMPCBase):
 
         g = casadi.vertcat(constraints)
 
+        if self._lift_cost:
+            # Lifted cost terms: extra variables w (unbounded) tied to their targets by
+            # the equalities w - L' e = 0, appended last so every other slice is unchanged.
+            target = self.lift_target()
+            opt_variables = casadi.vertcat(opt_variables, self.w_dv)
+            g = casadi.vertcat(g, self.w_dv - target)
+            opt_params = casadi.vertcat(opt_params, self.L_sym)
+            self.lbg = casadi.vertcat(self.lbg, casadi.DM.zeros(self.n_lift, 1))
+            self.ubg = casadi.vertcat(self.ubg, casadi.DM.zeros(self.n_lift, 1))
+            self.lbx = casadi.vertcat(self.lbx, -casadi.inf * casadi.DM.ones(self.n_lift, 1))
+            self.ubx = casadi.vertcat(self.ubx, casadi.inf * casadi.DM.ones(self.n_lift, 1))
+            # Initial guess for w: its target at the primal guess, so the lifted
+            # equalities hold at the start of every solve.
+            self._lift_init_func = casadi.Function(
+                'lift_init', [self.z_dv, self.u_dv, self.z_ref, self.u_prev, self.L_sym],
+                [target])
+
         optimization_prob = {'f': cost, 'x': opt_variables, 'p': opt_params, 'g': g}
 
         if solver_options is None:
@@ -755,8 +776,13 @@ class KinematicMPCCasadi(KinematicMPCBase):
                     self.ego_radius_value
                 )
             if self._use_symbolic_weights:
-                opt_parameters = casadi.vertcat(
-                    opt_parameters, casadi.DM(self.weight_parameter_values()))
+                weight_values = casadi.DM(self.weight_parameter_values())
+                opt_parameters = casadi.vertcat(opt_parameters, weight_values)
+                if self._lift_cost:
+                    lift_values = weight_values[weight_values.numel() - self.L_sym.numel():]
+                    opt_variables = casadi.vertcat(opt_variables, self._lift_init_func(
+                        self.z_dv_value, self.u_dv_value, self.z_ref_value,
+                        self.u_prev_value, lift_values))
 
             dual_variables = {}
             if self.warmstart:

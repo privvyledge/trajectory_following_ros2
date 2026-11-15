@@ -5,7 +5,8 @@ import casadi
 from abc import ABC, abstractmethod
 
 from trajectory_following_ros2.utils import trajectory_utils
-from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix, weight_param_vector
+from trajectory_following_ros2.utils.mpc_weight_utils import (
+    is_diagonal, weight_matrix, weight_param_vector, weight_split)
 
 _logger = logging.getLogger('trajectory_following_ros2.casadi')
 
@@ -21,6 +22,9 @@ class KinematicMPCBase(ABC):
     """
 
     _use_symbolic_weights: bool = True
+    # Subclasses whose sqpmethod path should use the lifted cost (see _setup_cost_lifting).
+    _lift_coupled_weights: bool = False
+    _lift_cost: bool = False
 
     def __init__(self, vehicle=None, horizon=15, sample_time=0.02, wheelbase=0.256,
                  nx=4, nu=2, x0=None, u0=None,
@@ -328,6 +332,7 @@ class KinematicMPCBase(ABC):
             self.R = casadi.reshape(self.R_sym, nu, nu)
             self.Qf = casadi.reshape(self.Qf_sym, nx, nx)
             self.Rd = casadi.reshape(self.Rd_sym, nu, nu)
+        self._setup_cost_lifting(horizon, nx, nu)
         objective = 0.0
         constraints = []
         return mpc, objective, constraints
@@ -364,14 +369,77 @@ class KinematicMPCBase(ABC):
             err = casadi.vertcat(err[0:3], self._wrap_angle(err[3]))
         return err
 
+    def _setup_cost_lifting(self, horizon, nx, nu):
+        """Decide whether the quadratic cost terms are lifted, and declare their symbols.
+
+        sqpmethod's default ``regularize`` convexification adds a Gershgorin bound to the
+        whole Lagrangian Hessian. A coupled (non-diagonal) weight makes a positive-definite
+        cost Hessian fail the row test, so every iteration is shifted by a large multiple
+        of the identity and the SQP crawls (about 100 iterations instead of 2). Lifting
+        splits each weight as ``W = diag(d) + L L'`` (``weight_split``) and writes
+        ``e' W e`` as ``e' diag(d) e + w' w`` with the linear equality ``w = L' e``: the
+        coupling moves into the constraint Jacobian, where convexification does not look.
+        Keeping most of the diagonal on ``e`` matters near obstacles: without it the
+        constraint curvature alone sets the shift, which then also distorts the cost
+        curvature on ``w``.
+
+        Only sqpmethod (``solver_type='quad'``) with a non-diagonal weight at build time is
+        lifted, so diagonal weights and the IPOPT/QP paths keep their exact formulation.
+        The factors ``L`` are parameters, so runtime weight changes need no rebuild.
+        """
+        self._lift_cost = bool(
+            self._lift_coupled_weights and self._use_symbolic_weights
+            and getattr(self, 'solver_type', None) == 'quad'
+            and not all(is_diagonal(m) for m in (
+                self.Q_value, self.R_value, self.Qf_value, self.Rd_value)))
+        if not self._lift_cost:
+            return
+        # Split parameters in the weight-parameter order Q, R, Qf, Rd, each as the kept
+        # diagonal d (n) followed by the factor L (n x n, column-major).
+        sizes = (nx, nu, nx, nu)
+        self.L_sym = self.symbol_type.sym('lift_weights', sum(n + n * n for n in sizes))
+        splits, start = [], 0
+        for n in sizes:
+            d = self.L_sym[start:start + n]
+            fac = casadi.reshape(self.L_sym[start + n:start + n + n * n], n, n)
+            splits.append((d, fac))
+            start += n + n * n
+        self.LQ, self.LR, self.LQf, self.LRd = splits
+        # w = [state terms 0..N (nx each), input terms (nu each), rate terms (nu each)]
+        self.n_lift = nx * (horizon + 1) + 2 * nu * horizon
+        self.w_dv = self.symbol_type.sym('w_dv', self.n_lift)
+        self._lift_targets = [None] * self.n_lift
+
+    def _cost_term(self, err, W, split, offset):
+        """``err' W err``, or ``err' diag(d) err + w' w`` with ``w`` the lifted slice at
+        ``offset`` (target ``L' err``) when the cost is lifted; ``split = (d, L)``."""
+        if not self._lift_cost:
+            return self._quad_form(err, W)
+        d, fac = split
+        n = err.shape[0]
+        target = casadi.mtimes(fac.T, err)
+        for i in range(n):
+            self._lift_targets[offset + i] = target[i]
+        w = self.w_dv[offset:offset + n]
+        return casadi.dot(err, d * err) + casadi.dot(w, w)
+
+    def lift_target(self):
+        """The lifted variables' targets ``L' e`` in the order of ``w_dv``."""
+        return casadi.vertcat(*self._lift_targets)
+
     def objective_function_setup(self):
         cost = 0
         u_prev = self.u_prev
+        nzw = self.nx * (self.horizon + 1)
         for k in range(self.horizon):
-            cost += self._quad_form(self._state_error(k), self.Q)
+            cost += self._cost_term(self._state_error(k), self.Q,
+                                    getattr(self, 'LQ', None), k * self.nx)
 
-            cost += self._quad_form(self.u_dv[:, k], self.R)
-            cost += self._quad_form(self.u_dv[:, k] - u_prev, self.Rd)
+            cost += self._cost_term(self.u_dv[:, k], self.R,
+                                    getattr(self, 'LR', None), nzw + k * self.nu)
+            cost += self._cost_term(self.u_dv[:, k] - u_prev, self.Rd,
+                                    getattr(self, 'LRd', None),
+                                    nzw + (self.horizon + k) * self.nu)
             u_prev = self.u_dv[:, k]
 
             if not casadi.is_equal(self.P_u_rate, casadi.DM.zeros((self.nu, self.nu))):
@@ -390,7 +458,8 @@ class KinematicMPCBase(ABC):
                     cost += casadi.mtimes(
                         casadi.diag(self.P_obstacle_avoidance).T, self.sl_obs_dv[:, k])
 
-        cost += self._quad_form(self._state_error(self.horizon), self.Qf)
+        cost += self._cost_term(self._state_error(self.horizon), self.Qf,
+                                getattr(self, 'LQf', None), self.horizon * self.nx)
         cost *= 0.5
         return cost
 
@@ -504,10 +573,13 @@ class KinematicMPCBase(ABC):
 
     def weight_parameter_values(self):
         """Numeric weights in the order and layout of the symbolic weight parameters."""
-        return np.concatenate([weight_param_vector(self.Q_value),
-                               weight_param_vector(self.R_value),
-                               weight_param_vector(self.Qf_value),
-                               weight_param_vector(self.Rd_value)])
+        mats = (self.Q_value, self.R_value, self.Qf_value, self.Rd_value)
+        values = [weight_param_vector(m) for m in mats]
+        if self._lift_cost:
+            for m in mats:
+                d, fac = weight_split(m)
+                values += [d, weight_param_vector(fac)]
+        return np.concatenate(values)
 
     def reset(self, z0=None):
         if z0 is None:

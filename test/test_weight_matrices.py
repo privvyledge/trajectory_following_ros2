@@ -172,6 +172,7 @@ def test_casadi_function_formulation_uses_full_matrices(tmp_path):
     z, zref, u, u_prev = _random_problem(0)
     w = [wu.weight_param_vector(m) for m in (Q, R, QF, RD)]
     got = float(f(z, u, zref, u_prev, *w))
+    assert ctrl._lift_cost is False  # IPOPT path keeps the plain quadratic form
     assert got == pytest.approx(_expected_cost(z, zref, u, u_prev), rel=1e-10)
     np.testing.assert_allclose(ctrl.weight_parameter_values(), np.concatenate(w))
 
@@ -289,3 +290,78 @@ def test_casadi_adapter_warns_on_coupled_weights_only_for_sqpmethod():
                                 initial_weights=(Q, R, RD, QF))
     quiet.set_weights(Q, R, RD, QF)
     assert log.warn.call_count == 1
+
+
+# ------------------------------------------------------------------ sqpmethod cost lifting
+
+def test_weight_factor_reconstructs_coupled_diagonal_and_singular_weights():
+    for m in (_spd(4, 5), np.diag([4.0, 0.0, 9.0, 1.0]), np.zeros((2, 2)),
+              np.outer([1.0, 2.0], [1.0, 2.0])):
+        f = wu.weight_factor(m)
+        np.testing.assert_allclose(f @ f.T, m, atol=1e-12)
+    np.testing.assert_array_equal(wu.weight_factor(np.diag([4.0, 9.0])), np.diag([2.0, 3.0]))
+
+
+def test_weight_split_keeps_the_largest_uniform_share_of_the_diagonal():
+    d, fac = wu.weight_split(np.diag([4.0, 9.0]))
+    np.testing.assert_array_equal(d, [4.0, 9.0])
+    np.testing.assert_array_equal(fac, np.zeros((2, 2)))
+    for m in (_spd(4, 6), np.outer([1.0, 2.0], [1.0, 2.0]), np.diag([0.0, 2.0])):
+        d, fac = wu.weight_split(m)
+        np.testing.assert_allclose(np.diag(d) + fac @ fac.T, m, atol=1e-12)
+        assert np.min(np.linalg.eigvalsh(m - np.diag(d))) >= -1e-10
+    rho = 0.3
+    equi = np.full((3, 3), rho) + (1 - rho) * np.eye(3)
+    np.testing.assert_allclose(wu.weight_split(equi)[0], [1 - rho] * 3)
+
+
+def _sqp_controller(tmp_path, weights, lift):
+    from trajectory_following_ros2.casadi.kinematic_mpc_casadi import KinematicMPCCasadi
+    q, r, qf, rd = weights
+    return KinematicMPCCasadi(
+        horizon=N, sample_time=0.05, wheelbase=0.256,
+        x0=np.zeros((4, 1)), u0=np.zeros((2, 1)), Q=q, R=r, Qf=qf, Rd=rd,
+        solver_type='quad', solver='qrqp', slack_weights_u_rate=None, max_iter=100,
+        code_gen_mode='none', code_gen_directory=str(tmp_path), lift_coupled_weights=lift)
+
+
+def _solve_u(ctrl):
+    ref = np.zeros((4, N + 1))
+    ref[0] = 0.05 * np.arange(N + 1)
+    ref[1] = 0.1
+    ref[2] = 1.0
+    ctrl.update(state=[0.0, 0.0, 0.5, 0.05], ref_traj=ref.tolist(), previous_input=[0.0, 0.0])
+    sol = ctrl.solve()
+    assert sol['solver_status']
+    return sol['u_mpc']
+
+
+def test_sqpmethod_lifts_coupled_weights_to_the_same_cost_and_solution(tmp_path):
+    coupled = (Q, R, QF, RD)
+    lifted = _sqp_controller(tmp_path / 'lift', coupled, True)
+    plain = _sqp_controller(tmp_path / 'plain', coupled, False)
+    assert lifted._lift_cost is True and plain._lift_cost is False
+
+    # With w at its target L'e the lifted objective is the original cost.
+    j = casadi.substitute(lifted.objective, lifted.w_dv, lifted.lift_target())
+    f = casadi.Function('J', [lifted.z_dv, lifted.u_dv, lifted.z_ref, lifted.u_prev,
+                              lifted.L_sym], [j])
+    z, zref, u, u_prev = _random_problem(0)
+    lift_values = np.concatenate([np.concatenate([d, wu.weight_param_vector(fac)])
+                                  for d, fac in map(wu.weight_split, (Q, R, QF, RD))])
+    assert float(f(z, u, zref, u_prev, lift_values)) == pytest.approx(
+        _expected_cost(z, zref, u, u_prev), rel=1e-10)
+
+    # Both stop at sqpmethod's 1e-6 primal/dual tolerances, not at the exact optimum.
+    np.testing.assert_allclose(_solve_u(lifted), _solve_u(plain), rtol=0, atol=1e-5)
+    # Runtime weight changes reach the factor parameters without a rebuild.
+    diag = (np.diag([2.0, 3.0, 0.5, 1.0]), np.diag([0.1, 0.2]), np.zeros((4, 4)),
+            np.diag([1.0, 0.5]))
+    lifted.set_weights(diag[0], diag[1], diag[3], diag[2])
+    plain.set_weights(diag[0], diag[1], diag[3], diag[2])
+    np.testing.assert_allclose(_solve_u(lifted), _solve_u(plain), rtol=0, atol=1e-5)
+
+
+def test_sqpmethod_keeps_diagonal_weights_unlifted(tmp_path):
+    diag = (np.eye(4), np.eye(2), np.eye(4), np.eye(2))
+    assert _sqp_controller(tmp_path, diag, True)._lift_cost is False
