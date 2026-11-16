@@ -25,14 +25,15 @@
     # is capped at max_accel*dt = 0.15 m/s however large the reference is. Measured
     # on gosling1 with a speed staircase (2026-08-07, wheels on stands, >90% of
     # samples turning): breakaway 0.18 m/s forward, 0.15 reverse; dropout 0.12
-    # forward, 0.15 reverse; nothing turns at all below 0.06. On the ground the
-    # floor is higher -- 0.20-0.26 m/s, read off the command at which drive resumes
-    # after a VESC dropout, and consistent with an earlier ERPM sweep.
+    # forward, 0.15 reverse; nothing turns at all below 0.06. On the ground it is
+    # about the same (2026-08-08, floor off, command at the instant the wheels turn):
+    # forward 0.124-0.198 m/s, median 0.185; reverse 0.150.
     #
     # So the ceiling sits BELOW the floor: the vehicle cannot reliably start itself,
     # and every stall costs 0.5-0.8 s of sub-deadband creep before it happens to
-    # catch. Left at 0.0 until A/B'd on the car; 0.25 is the value the measurements
-    # support. Hot-reloadable, so it can be switched mid-run with `ros2 param set`.
+    # catch. Left at 0.0 here; pin it per leg in the weights overlay (a ground A/B
+    # showed 0.25 and 0.30 both shorten pull-away). Hot-reloadable, so it can be
+    # switched mid-run with `ros2 param set`.
     breakaway_speed: 0.0
     breakaway_engage_speed: 0.05    # |v| below this counts as stopped
     breakaway_release_speed: 0.0    # 0 => half of breakaway_speed (= the dropout speed)

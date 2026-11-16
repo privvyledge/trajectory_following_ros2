@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2 qualification gates for the captured CARLA obstacle-208 scene.
+"""Qualification gates for the captured CARLA obstacle-208 scene.
 
 RE-SCOPED 2026-08-04. The gate previously demanded the harness reproduce the
 terminal wedge abeam obstacle 208. It cannot, by construction, and the target was

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2 offline replay harness: batch-run the CARLA obstacle scene, one manifest per run.
+"""Offline replay harness: batch-run the CARLA obstacle scene, one manifest per run.
 
 Topology, matching the vehicle exactly::
 

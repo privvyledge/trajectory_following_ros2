@@ -841,7 +841,8 @@ class BaseTrajectoryTracker(Node, ABC):
         # one-step state, v_measured + a*dt, so it is capped at max_accel*dt no matter
         # what the reference asks for -- 0.15 m/s at the defaults. Measured on gosling1
         # (2026-08-07, speed staircase): a stopped motor needs 0.18 m/s forward /
-        # 0.15 m/s reverse to turn reliably ON STANDS, and 0.20-0.26 m/s on the ground.
+        # 0.15 m/s reverse to turn reliably on stands, and about the same on the ground
+        # (2026-08-08, floor off: forward median 0.185 m/s, range 0.124-0.198).
         # The ceiling therefore sits below the floor and the vehicle cannot reliably
         # start itself; when an external event stops it mid-drive, restart takes
         # 0.5-0.8 s of sub-deadband creep instead of one tick. This republishes the
@@ -3011,7 +3012,7 @@ class BaseTrajectoryTracker(Node, ABC):
         The published speed is the solver's one-step state, ``v_measured + a*dt``,
         so from rest it cannot exceed ``max_accel*dt`` however large the reference
         is. On gosling1 that ceiling (0.15 m/s) sits below the measured breakaway
-        floor (0.18 m/s on stands, 0.20-0.26 on the ground), so a stopped vehicle
+        floor (0.18 m/s on stands, median 0.185 on the ground), so a stopped vehicle
         commands a creep the motor ignores, stays stopped, and re-commands the same
         creep next tick. This lifts the magnitude -- never the sign, never a zero --
         while that condition holds.

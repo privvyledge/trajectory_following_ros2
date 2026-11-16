@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2 topology sanity check: replay publisher -> aggregator -> controller topic.
+"""Topology sanity check: replay publisher -> aggregator -> controller topic.
 
 Holds the ego at the run-H stall pose, runs the real replay publisher and the real
 ``obstacle_aggregator`` as separate processes (the live topology), and counts what

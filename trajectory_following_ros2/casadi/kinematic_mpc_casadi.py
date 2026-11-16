@@ -14,9 +14,12 @@ Two constructor parameters shape the prediction model:
         'nonlinear' (default) -- full kinematic ODE discretized by
                                  ``discrete_integration_method``.
         'ltv'                 -- forward-Jacobian (1st-order Taylor) linearization
-                                 ``x_{k+1}=A x+B u+G``. Evaluated at the decision
-                                 variables it collapses to ``nonlinear + euler``
-                                 (NOT a frozen-reference QP). See CLAUDE.md.
+                                 ``x_{k+1}=A x+B u+G``, with A/B/G evaluated at
+                                 per-stage parameter operating points
+                                 ``z_op``/``u_op`` (refreshed each tick from the
+                                 shifted previous solution), so the dynamics are
+                                 affine in the decision variables. With
+                                 ``solver_type='qp'`` this is one QP per tick.
     discrete_integration_method:
         'rk4' (default) -- 4th-order Runge-Kutta. Recommended for the MPC model.
         'euler'         -- 1st-order forward Euler. Emits a startup warning; use
