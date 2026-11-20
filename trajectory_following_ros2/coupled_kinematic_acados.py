@@ -83,6 +83,7 @@ class AcadosSolverAdapter(BaseSolver):
                  dt: float = 0.05,
                  u_min: Optional[np.ndarray] = None,
                  u_max: Optional[np.ndarray] = None,
+                 vel_bound: Optional[tuple] = None,
                  rate_max: Optional[np.ndarray] = None,
                  failure_dump_file: str = '',
                  solver_config_file: str = '',
@@ -110,6 +111,11 @@ class AcadosSolverAdapter(BaseSolver):
         self._u_max = (np.asarray(u_max, dtype=float) if u_max is not None
                        else np.array([np.inf, np.inf]))
         self._rate_max = np.asarray(rate_max, dtype=float) if rate_max is not None else None
+        # The generated speed box, rewritten per solve by _apply_speed_box; None leaves
+        # the generated box alone.
+        self._vel_bound = (None if vel_bound is None
+                           else (float(vel_bound[0]), float(vel_bound[1])))
+        self._vel_box_applied = None
         self._failure_dump_file = os.path.expanduser(str(failure_dump_file).strip())
         if self._failure_dump_file and not self._failure_dump_file.endswith('.npz'):
             self._failure_dump_file += '.npz'
@@ -158,6 +164,47 @@ class AcadosSolverAdapter(BaseSolver):
             self._weight_params = np.concatenate([
                 weight_param_vector(self._Q), weight_param_vector(self._R),
                 weight_param_vector(self._Qe), weight_param_vector(self._Rd)])
+
+    supports_runtime_bounds = True
+
+    def _apply_bounds(self, vel_bound, acc_bound, delta_bound) -> None:
+        """Override the generated box bounds per stage, as the stage-0 rate bound does.
+
+        The OCP box-bounds the inputs at stages 0..N-1 (``idxbu``), written here, and
+        the speed at stages 1..N-1 (``idxbx``), written by ``_apply_speed_box`` on every
+        solve. ``reset()`` clears only the iterate, so these survive the
+        failure-recovery path.
+        """
+        self._u_min = np.array([acc_bound[0], delta_bound[0]], dtype=float)
+        self._u_max = np.array([acc_bound[1], delta_bound[1]], dtype=float)
+        for k in range(self._horizon):
+            self._controller.constraints_set(k, 'lbu', self._u_min)
+            self._controller.constraints_set(k, 'ubu', self._u_max)
+        self._stage0_lbu = self._u_min.copy()
+        self._stage0_ubu = self._u_max.copy()
+        self._vel_bound = (float(vel_bound[0]), float(vel_bound[1]))
+        self._vel_box_applied = None
+
+    def _apply_speed_box(self, v0: float) -> None:
+        """Write the stage 1..N-1 speed box, widened just enough to contain ``v0``.
+
+        Stage 0 is the x0 equality and the terminal stage has no state box. A box the
+        measured speed is outside of can be unreachable in one step (a live max_speed
+        drop from 1.4 to 1.0 m/s at -3 m/s^2 and 0.05 s gave status 4), while holding
+        ``v0`` always satisfies the widened box. The reference speed is capped at the
+        new limit, so the cost still brings the speed down, and the published command
+        is clipped to the true limit regardless.
+        """
+        if self._vel_bound is None:
+            return
+        lo, hi = self._vel_bound
+        box = (min(lo, float(v0)), max(hi, float(v0)))
+        if box == self._vel_box_applied:
+            return
+        for k in range(1, self._horizon):
+            self._controller.constraints_set(k, 'lbx', np.array([box[0]]))
+            self._controller.constraints_set(k, 'ubx', np.array([box[1]]))
+        self._vel_box_applied = box
 
     def _obs_params(self, k: int) -> list:
         """Return the obstacle portion of the p vector for stage k."""
@@ -403,6 +450,8 @@ class AcadosSolverAdapter(BaseSolver):
     def solve(self, x0: np.ndarray, xref: np.ndarray,
               u_prev: np.ndarray) -> SolverResult:
         # x0: (4,); xref: (4, N+1); u_prev: (2,)
+        self._sync_bounds()
+        self._apply_speed_box(x0[2])
         self._controller.constraints_set(0, 'lbx', x0)
         self._controller.constraints_set(0, 'ubx', x0)
         self._apply_input_rate_bound(u_prev)
@@ -798,6 +847,7 @@ class KinematicCoupledAcados(BaseTrajectoryTracker):
             dt=self.sample_time,
             u_min=np.array([self.MAX_DECEL, self.MIN_STEER_ANGLE]),
             u_max=np.array([self.MAX_ACCEL, self.MAX_STEER_ANGLE]),
+            vel_bound=(self.MIN_SPEED, self.MAX_SPEED),
             # Steering rate only; the acceleration rate is left unbounded (inf) and
             # stays shaped by the Rd cost. max_steer_rate is a real servo slew limit,
             # but max_jerk is a comfort/Bryson-weight parameter, not an actuator limit —

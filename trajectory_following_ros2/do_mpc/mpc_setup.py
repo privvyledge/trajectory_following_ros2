@@ -286,6 +286,25 @@ class MPC(object):
         if reset:
             self.mpc.setup()
 
+    def set_bounds(self, vel_bound, acc_bound, delta_bound):
+        """Replace the speed, acceleration and steering boxes on the built MPC.
+
+        ``delta_bound`` is in radians here (``constraints_setup`` takes degrees). After
+        setup, do-mpc writes a new ``bounds`` entry straight into the NLP's ``lbx``/``ubx``
+        (speed at stages 1..N-1, inputs at every stage), so no re-setup is needed. The
+        terminal stage has no speed box at build time and still has none afterwards.
+        """
+        self.set_speed_bound(*vel_bound)
+        self.mpc.bounds['lower', '_u', 'acc'] = acc_bound[0]
+        self.mpc.bounds['upper', '_u', 'acc'] = acc_bound[1]
+        self.mpc.bounds['lower', '_u', 'delta'] = delta_bound[0]
+        self.mpc.bounds['upper', '_u', 'delta'] = delta_bound[1]
+
+    def set_speed_bound(self, lower, upper):
+        """Replace only the speed box (stages 1..N-1) on the built MPC."""
+        self.mpc.bounds['lower', '_x', 'vel'] = lower
+        self.mpc.bounds['upper', '_x', 'vel'] = upper
+
     def get_control(self, x0):
 
         # # update current waypoint

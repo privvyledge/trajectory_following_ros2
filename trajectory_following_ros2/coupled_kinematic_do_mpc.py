@@ -14,8 +14,12 @@ from trajectory_following_ros2.do_mpc.mpc_setup import initialize_mpc_problem
 class DoMpcSolverAdapter(BaseSolver):
     """Wraps the do-mpc Controller to conform to BaseSolver."""
 
-    def __init__(self, controller):
+    def __init__(self, controller, vel_bound=None):
         self._controller = controller
+        # The built speed box, rewritten per solve by _apply_speed_box; None leaves it.
+        self._vel_bound = (None if vel_bound is None
+                           else (float(vel_bound[0]), float(vel_bound[1])))
+        self._vel_box_applied = None
 
     def initialize(self, x0: np.ndarray) -> None:
         self._controller.mpc.x0 = x0.reshape(-1, 1)
@@ -25,8 +29,32 @@ class DoMpcSolverAdapter(BaseSolver):
                     Rd: np.ndarray, Qf: np.ndarray) -> None:
         self._controller.set_weights(Q, R, Rd, Qf)
 
+    supports_runtime_bounds = True
+
+    def _apply_bounds(self, vel_bound, acc_bound, delta_bound) -> None:
+        self._controller.set_bounds(vel_bound, acc_bound, delta_bound)
+        self._vel_bound = (float(vel_bound[0]), float(vel_bound[1]))
+        self._vel_box_applied = None
+
+    def _apply_speed_box(self, v0: float) -> None:
+        """Widen the speed box just enough to contain the measured speed ``v0``.
+
+        A box ``v0`` is outside of can be unreachable at stage 1 (e.g. right after a
+        live max_speed drop), which makes the NLP infeasible; holding ``v0`` always
+        satisfies the widened box, and the capped reference brings the speed down.
+        """
+        if self._vel_bound is None:
+            return
+        lo, hi = self._vel_bound
+        box = (min(lo, float(v0)), max(hi, float(v0)))
+        if box != self._vel_box_applied:
+            self._controller.set_speed_bound(*box)
+            self._vel_box_applied = box
+
     def solve(self, x0: np.ndarray, xref: np.ndarray,
               u_prev: np.ndarray) -> SolverResult:
+        self._sync_bounds()
+        self._apply_speed_box(np.asarray(x0, dtype=float).ravel()[2])
         # xref: (4, N+1) → reference_states expects (N+1, 4)
         self._controller.reference_states[:, :] = xref.T
 
@@ -135,7 +163,7 @@ class KinematicCoupledDoMpc(BaseTrajectoryTracker):
         )
 
         self.get_logger().info(f'do_mpc MPC built (model_type={model_type}).')
-        return DoMpcSolverAdapter(controller)
+        return DoMpcSolverAdapter(controller, vel_bound=(self.MIN_SPEED, self.MAX_SPEED))
 
 
 def main(args=None):

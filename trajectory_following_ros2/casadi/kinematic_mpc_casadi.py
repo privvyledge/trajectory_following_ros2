@@ -384,6 +384,24 @@ class KinematicMPCCasadi(KinematicMPCBase):
 
         return constraints, lbg, ubg, lbx, ubx
 
+    def set_bounds(self, vel_bound, acc_bound, delta_bound):
+        """Replace the speed, acceleration and steering boxes without a rebuild.
+
+        They live in the numeric ``lbx``/``ubx`` passed to every solve, so new copies
+        are built and swapped in whole. Stage 0 speed stays unbounded, as in
+        ``constraints_setup``.
+        """
+        n_z = self.nx * (self.horizon + 1)
+        n_zu = n_z + self.nu * self.horizon
+        lbx, ubx = casadi.DM(self.lbx), casadi.DM(self.ubx)
+        lbx[self.nx + 2:n_z:self.nx] = vel_bound[0]
+        ubx[self.nx + 2:n_z:self.nx] = vel_bound[1]
+        lbx[n_z:n_zu:self.nu] = acc_bound[0]
+        ubx[n_z:n_zu:self.nu] = acc_bound[1]
+        lbx[n_z + 1:n_zu:self.nu] = delta_bound[0]
+        ubx[n_z + 1:n_zu:self.nu] = delta_bound[1]
+        self.lbx, self.ubx = lbx, ubx
+
     def setup_solver(self, cost, constraints, solver_type='nlp',
                      solver_options=None, solver='ipopt', suppress_output=True,
                      use_nlp_interface_for_qp=True, overwrite_c_code=True):

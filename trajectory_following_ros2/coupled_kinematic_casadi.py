@@ -78,6 +78,14 @@ class CasAdiSolverAdapter(BaseSolver):
         self._controller.set_weights(Q, R, Rd, Qf)
         self._check_coupled_weights(Q, R, Rd, Qf)
 
+    supports_runtime_bounds = True
+
+    def _apply_bounds(self, vel_bound, acc_bound, delta_bound) -> None:
+        # Both formulations hold the boxes as solve-time data (lbx/ubx or Opti
+        # parameters), so this takes effect on the solve that follows.
+        self._controller.set_bounds(vel_bound, acc_bound, delta_bound)
+        self._v_min, self._v_max = vel_bound
+
     def _check_coupled_weights(self, Q, R, Rd, Qf) -> None:
         """Warn when non-diagonal weights meet the sqpmethod path, which slows sharply."""
         if not self._warn_coupled_weights or self._logger is None:
@@ -101,6 +109,7 @@ class CasAdiSolverAdapter(BaseSolver):
     def solve(self, x0: np.ndarray, xref: np.ndarray,
               u_prev: np.ndarray) -> SolverResult:
         # xref: (4, N+1); u_prev: (2,)
+        self._sync_bounds()
         x0 = np.array(x0, dtype=float).copy()
         if hasattr(self, '_v_min') and hasattr(self, '_v_max'):
             x0[2] = np.clip(x0[2], self._v_min, self._v_max)

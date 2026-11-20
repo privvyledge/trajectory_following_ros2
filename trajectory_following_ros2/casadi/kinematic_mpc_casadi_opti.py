@@ -202,6 +202,12 @@ class KinematicMPCCasadiOpti(object):
         self._mpc_for_weights = mpc
         self._apply_weights()
 
+        # Speed/acceleration/steering boxes as (lower, upper) parameters, so set_bounds
+        # needs no rebuild either. constraints_setup assigns their values.
+        self.vel_bound_p = mpc.parameter(2)
+        self.acc_bound_p = mpc.parameter(2)
+        self.delta_bound_p = mpc.parameter(2)
+
         # Decision variables
         '''
         Actual trajectory we will follow given the optimal solution.
@@ -344,15 +350,18 @@ class KinematicMPCCasadiOpti(object):
             # # discrete_solution = self.kin_bic_model.discretize(integration_function, temp_x, temp_u)
 
         # state constraints
-        self.mpc.subject_to(self.mpc.bounded(vel_bound[0], self.v_dv, vel_bound[1]))
+        self.set_bounds(vel_bound, acc_bound, delta_bound)
+        self.mpc.subject_to(self.mpc.bounded(
+            self.vel_bound_p[0], self.v_dv, self.vel_bound_p[1]))
         self.mpc.subject_to(self.mpc.bounded(-2 * casadi.pi, self.psi_dv, 2 * casadi.pi))
 
         # Input Bound Constraints
-        self.mpc.subject_to(self.mpc.bounded(acc_bound[0], self.acc_dv, acc_bound[1]))
+        self.mpc.subject_to(self.mpc.bounded(
+            self.acc_bound_p[0], self.acc_dv, self.acc_bound_p[1]))
         self.mpc.subject_to(
-            self.mpc.bounded(delta_bound[0],
+            self.mpc.bounded(self.delta_bound_p[0],
                              self.delta_dv,
-                             delta_bound[1]))
+                             self.delta_bound_p[1]))
 
         # Input Rate Bound Constraints. todo: refactor without for loop and test, i.e use a for-loop or map to assign the rates and set the bound
         slack_flag = int(not casadi.is_equal(self.P_u_rate, casadi.DM.zeros((self.nu, self.nu))))
@@ -699,6 +708,12 @@ class KinematicMPCCasadiOpti(object):
         self._store_weights(Q, R, self.Rd_value if Rd is None else Rd,
                             self.Qf_value if Qf is None else Qf)
         self._apply_weights()
+
+    def set_bounds(self, vel_bound, acc_bound, delta_bound):
+        """Set the speed, acceleration and steering boxes (Opti parameters, no rebuild)."""
+        self.mpc.set_value(self.vel_bound_p, list(vel_bound))
+        self.mpc.set_value(self.acc_bound_p, list(acc_bound))
+        self.mpc.set_value(self.delta_bound_p, list(delta_bound))
 
     def reset(self, z0=None):
         if z0 is None:

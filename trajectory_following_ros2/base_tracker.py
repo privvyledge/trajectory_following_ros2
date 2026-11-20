@@ -3290,6 +3290,10 @@ class BaseTrajectoryTracker(Node, ABC):
         weight_overrides = {}
         weights_changed = False
         failure_policy_changed = False
+        # Speed/accel bounds are pushed into the solver once after the loop, like the
+        # weights; the snapshot restores them if the batch is rejected.
+        bounds_changed = False
+        prev_bounds = (self.MIN_SPEED, self.MAX_SPEED, self.MAX_DECEL, self.MAX_ACCEL)
         for param in params:
             success = True
             if param.name == 'robot_frame':
@@ -3307,6 +3311,7 @@ class BaseTrajectoryTracker(Node, ABC):
             elif param.name == 'max_speed':
                 self.MAX_SPEED = param.value
                 self._apply_speed_policy()
+                bounds_changed = True
             elif param.name == 'use_speed_profile':
                 self.use_speed_profile = param.value
                 self._apply_speed_policy()
@@ -3343,11 +3348,23 @@ class BaseTrajectoryTracker(Node, ABC):
                 self.projection_window = param.value
                 self._apply_speed_policy()
             elif param.name == 'min_speed':
-                self.MIN_SPEED = param.value
+                # Same rule as _read_parameters: without allow_reversing the lower speed
+                # bound is pinned to 0, or a live set would re-enable reverse.
+                if self.allow_reversing:
+                    self.MIN_SPEED = param.value
+                else:
+                    self.MIN_SPEED = 0.0
+                    if param.value != 0.0:
+                        self.get_logger().warn(
+                            f'min_speed={param.value} ignored: allow_reversing is False, '
+                            'so the lower speed bound stays 0.')
+                bounds_changed = True
             elif param.name == 'max_accel':
                 self.MAX_ACCEL = param.value
+                bounds_changed = True
             elif param.name == 'max_decel':
                 self.MAX_DECEL = param.value
+                bounds_changed = True
             elif param.name == 'envelope_decel':
                 if float(param.value) < 0.0:
                     success = False
@@ -3480,6 +3497,8 @@ class BaseTrajectoryTracker(Node, ABC):
             changes = ', '.join(f'{k}={v}' for k, v in weight_overrides.items())
             self.get_logger().info(
                 f'Param change: {changes} success={result.successful}')
+        if bounds_changed:
+            self._apply_bound_change(result, prev_bounds)
         if (failure_policy_changed and result.successful
                 and self.solver_failure_mode == 'hold_last'
                 and self.solver_failure_hold_count == 0
@@ -3487,6 +3506,40 @@ class BaseTrajectoryTracker(Node, ABC):
             self.get_logger().warn(
                 'Both solver failure hold gates are disabled; failures will publish zero.')
         return result
+
+    def _apply_bound_change(self, result, prev_bounds):
+        """Validate a live speed/accel bound change and push it into the solver.
+
+        The post-solve saturation reads ``MIN_SPEED``/``MAX_SPEED``/``MAX_DECEL``/
+        ``MAX_ACCEL`` directly; the solver was built with the launch values and keeps
+        them until ``set_bounds`` replaces them. An inverted box would make every
+        solve infeasible, so it is rejected. On any rejection the previous bounds are
+        restored, since a rejected set leaves the ROS parameters unchanged.
+        """
+        if result.successful and (self.MIN_SPEED > self.MAX_SPEED
+                                  or self.MAX_DECEL > self.MAX_ACCEL):
+            result.successful = False
+            result.reason = (
+                f'Rejected bounds: need min_speed <= max_speed and max_decel <= max_accel '
+                f'(got speed [{self.MIN_SPEED}, {self.MAX_SPEED}], '
+                f'accel [{self.MAX_DECEL}, {self.MAX_ACCEL}]).')
+            self.get_logger().error(result.reason)
+        if not result.successful:
+            max_speed_before = self.MAX_SPEED
+            self.MIN_SPEED, self.MAX_SPEED, self.MAX_DECEL, self.MAX_ACCEL = prev_bounds
+            if self.MAX_SPEED != max_speed_before:
+                self._apply_speed_policy()
+            return
+        if self._solver is None:
+            return  # built later from the current values
+        applied = self._solver.set_bounds(
+            (self.MIN_SPEED, self.MAX_SPEED), (self.MAX_DECEL, self.MAX_ACCEL),
+            (self.MIN_STEER_ANGLE, self.MAX_STEER_ANGLE))
+        if not applied:
+            self.get_logger().warn(
+                'This solver cannot change its bounds at runtime: it keeps planning '
+                'against the launch-time box, and only the post-solve saturation uses '
+                'the new values. Restart the node to apply them to the solver.')
 
     @staticmethod
     def update_queue(data_queue: queue.Queue, data, overwrite_if_full: bool = True):
