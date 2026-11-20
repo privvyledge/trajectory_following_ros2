@@ -368,7 +368,7 @@ class ImageOverlayNode(Node):
 
         if np.isfinite(img_pt).all():
             center = (int(round(img_pt[0])), int(round(img_pt[1])))
-            color = (0, 0, 255) # Red target
+            color = (0, 0, 255)  # Red target
 
             # Premium tracking crosshairs
             cv2.circle(img, center, 14, color, 2, lineType=cv2.LINE_AA)

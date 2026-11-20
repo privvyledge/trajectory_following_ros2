@@ -232,7 +232,7 @@ def generate_launch_description():
                         'controller awaits a TF from the path frame to global_frame before it '
                         'will accept a path, and tf2 subscribes to the ABSOLUTE /tf, so under '
                         'use_namespace that lookup cannot see a namespaced /<ns>/tf. Defaults '
-                        'to global_frame so the two cannot silently disagree; the loader\'s own '
+                        "to global_frame so the two cannot silently disagree; the loader's own "
                         'default is "map", which does not match this file\'s "odom" default. '
                         'Set both to "map" for a run with a global localizer.'
     )
