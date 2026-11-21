@@ -3322,25 +3322,30 @@ class BaseTrajectoryTracker(Node, ABC):
                 self.min_reference_speed = param.value
                 self._apply_speed_policy()
             elif param.name == 'breakaway_speed':
+                # Rejections set success = False rather than returning, so the
+                # batch-level restore of bounds/weights below still runs.
                 if param.value < 0.0:
+                    success = False
                     self.get_logger().error(
                         'breakaway_speed must be >= 0 (0 disables).')
-                    return SetParametersResult(successful=False)
-                self.breakaway_speed = param.value
-                self._breakaway_active = False
-                self._breakaway_sign = 0.0
+                else:
+                    self.breakaway_speed = param.value
+                    self._breakaway_active = False
+                    self._breakaway_sign = 0.0
             elif param.name == 'breakaway_engage_speed':
                 if param.value < 0.0:
+                    success = False
                     self.get_logger().error(
                         'breakaway_engage_speed must be >= 0.')
-                    return SetParametersResult(successful=False)
-                self.breakaway_engage_speed = param.value
+                else:
+                    self.breakaway_engage_speed = param.value
             elif param.name == 'breakaway_release_speed':
                 if param.value < 0.0:
+                    success = False
                     self.get_logger().error(
                         'breakaway_release_speed must be >= 0 (0 derives it).')
-                    return SetParametersResult(successful=False)
-                self.breakaway_release_speed = param.value
+                else:
+                    self.breakaway_release_speed = param.value
             elif param.name == 'arclength_index_advance':
                 self.arclength_index_advance = param.value
                 self._apply_speed_policy()
@@ -3481,18 +3486,22 @@ class BaseTrajectoryTracker(Node, ABC):
                 f'Param change: {param.name}={param.value} success={success}')
         # A pre-set callback that returns unsuccessful vetoes the whole atomic set,
         # so only apply the recompute when every param in the batch was accepted.
+        # Nothing may escape this callback: rclpy's parameter service catches only
+        # ParameterNotDeclaredException, so any other exception ends executor.spin().
         if weights_changed and result.successful:
+            prev_weights = (self.Q, self.R, self.Rd, self.Qf)
             try:
                 self._recompute_weights(overrides=weight_overrides)
-            except ValueError as exc:
-                # Nothing was assigned: the previous weights stay in force.
-                result.successful = False
-                result.reason = str(exc)
-                self.get_logger().error(
-                    f'Rejected weight change: {exc} Retaining previous weights.')
-            else:
                 if self._solver is not None:
+                    # A backend may still refuse weights the node accepts (do-mpc
+                    # takes only a diagonal Rd); its validation runs before it assigns.
                     self._solver.set_weights(self.Q, self.R, self.Rd, self.Qf)
+            except Exception as exc:  # noqa: BLE001 - see above
+                self.Q, self.R, self.Rd, self.Qf = prev_weights
+                result.successful = False
+                result.reason = f'{type(exc).__name__}: {exc}'
+                self.get_logger().error(
+                    f'Rejected weight change: {result.reason} Retaining previous weights.')
         if weights_changed:
             changes = ', '.join(f'{k}={v}' for k, v in weight_overrides.items())
             self.get_logger().info(
@@ -3513,16 +3522,22 @@ class BaseTrajectoryTracker(Node, ABC):
         The post-solve saturation reads ``MIN_SPEED``/``MAX_SPEED``/``MAX_DECEL``/
         ``MAX_ACCEL`` directly; the solver was built with the launch values and keeps
         them until ``set_bounds`` replaces them. An inverted box would make every
-        solve infeasible, so it is rejected. On any rejection the previous bounds are
-        restored, since a rejected set leaves the ROS parameters unchanged.
+        solve infeasible, so it is rejected, as is a non-finite value (a NaN passes any
+        ordering test, and CasADi refuses it when the box is next written) and an
+        acceleration box without a = 0 (the speed could then never be held). On any
+        rejection the previous bounds are restored, since a rejected set leaves the ROS
+        parameters unchanged.
         """
-        if result.successful and (self.MIN_SPEED > self.MAX_SPEED
-                                  or self.MAX_DECEL > self.MAX_ACCEL):
+        bounds = (self.MIN_SPEED, self.MAX_SPEED, self.MAX_DECEL, self.MAX_ACCEL)
+        if result.successful and not (
+                np.all(np.isfinite(bounds))
+                and self.MIN_SPEED <= self.MAX_SPEED
+                and self.MAX_DECEL <= 0.0 <= self.MAX_ACCEL):
             result.successful = False
             result.reason = (
-                f'Rejected bounds: need min_speed <= max_speed and max_decel <= max_accel '
-                f'(got speed [{self.MIN_SPEED}, {self.MAX_SPEED}], '
-                f'accel [{self.MAX_DECEL}, {self.MAX_ACCEL}]).')
+                f'Rejected bounds: need finite values, min_speed <= max_speed and '
+                f'max_decel <= 0 <= max_accel (got speed [{self.MIN_SPEED}, '
+                f'{self.MAX_SPEED}], accel [{self.MAX_DECEL}, {self.MAX_ACCEL}]).')
             self.get_logger().error(result.reason)
         if not result.successful:
             max_speed_before = self.MAX_SPEED

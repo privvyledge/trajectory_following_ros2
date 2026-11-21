@@ -120,6 +120,71 @@ def test_bounds_wait_for_the_next_solve_and_are_not_lost():
     assert [b[0] for b in s.applied] == [(0.0, 1.0), (0.0, 2.0)]
 
 
+# ------------------------------------------------- callback: nothing escapes, bad values rejected
+# rclpy's parameter service catches only ParameterNotDeclaredException, so an exception
+# out of parameter_change_callback ends executor.spin() from a plain ``ros2 param set``.
+
+_WEIGHT_PARAMS = dict(
+    use_bryson_weights=False, weight_psd_projection=False, weight_psd_floor=0.0,
+    Q=[1.0, 1.0, 1.0, 1.0], R=[0.1, 0.1], Rd=[0.1, 0.1], Qf=[1.0, 1.0, 1.0, 1.0],
+    max_error_x=1.0, max_error_y=1.0, max_error_v=1.0, max_error_psi=1.0,
+    bryson_max_accel=3.0, bryson_max_steer=0.4, max_jerk=1.5)
+
+
+def _weight_tracker(solver):
+    tracker = _tracker(solver)
+    tracker._gp = _WEIGHT_PARAMS.__getitem__
+    tracker.NX, tracker.NU, tracker.MAX_STEER_RATE = 4, 2, 1.0
+    tracker.Q, tracker.R = np.eye(4), np.eye(2)
+    tracker.Rd, tracker.Qf = np.eye(2), np.eye(4)
+    return tracker
+
+
+def test_backend_refusing_weights_rejects_the_change_and_keeps_the_old_ones():
+    solver = mock.MagicMock()
+    solver.set_weights.side_effect = ValueError('do-mpc supports only a diagonal Rd')
+    tracker = _weight_tracker(solver)
+    result = _set(tracker, Rd=[1.0, 0.5, 0.5, 1.0])  # valid for the node, not for do-mpc
+    assert not result.successful and 'diagonal Rd' in result.reason
+    np.testing.assert_array_equal(tracker.Rd, np.eye(2))
+
+
+@pytest.mark.parametrize('value', [0.0, -1.0, float('nan'), float('inf')])
+def test_bad_bryson_bound_is_rejected_not_raised(value):
+    solver = mock.MagicMock()
+    tracker = _weight_tracker(solver)
+    result = _set(tracker, use_bryson_weights=True, max_error_x=value)
+    assert not result.successful
+    np.testing.assert_array_equal(tracker.Q, np.eye(4))
+    solver.set_weights.assert_not_called()
+
+
+@pytest.mark.parametrize('name', ['min_speed', 'max_speed', 'max_accel', 'max_decel'])
+@pytest.mark.parametrize('value', [float('nan'), float('inf'), float('-inf')])
+def test_non_finite_bound_is_rejected(name, value):
+    solver = mock.MagicMock()
+    tracker = _tracker(solver)
+    assert not _set(tracker, **{name: value}).successful
+    assert (tracker.MIN_SPEED, tracker.MAX_SPEED, tracker.MAX_DECEL, tracker.MAX_ACCEL) == (
+        -1.5, 1.5, -3.0, 3.0)
+    solver.set_bounds.assert_not_called()
+
+
+def test_accel_box_must_admit_zero_acceleration():
+    tracker = _tracker(mock.MagicMock())
+    assert not _set(tracker, max_decel=0.5, max_accel=3.0).successful
+    assert tracker.MAX_DECEL == -3.0
+
+
+def test_rejected_breakaway_value_restores_the_rest_of_the_batch():
+    solver = mock.MagicMock()
+    tracker = _tracker(solver)
+    tracker.breakaway_speed = 0.2
+    assert not _set(tracker, max_speed=0.3, breakaway_speed=-1.0).successful
+    assert tracker.MAX_SPEED == 1.5 and tracker.breakaway_speed == 0.2
+    solver.set_bounds.assert_not_called()
+
+
 # ----------------------------------------------------------------------------- envelope
 
 H, DT = 10, 0.1

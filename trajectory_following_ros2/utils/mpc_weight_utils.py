@@ -205,7 +205,19 @@ def bryson_weights(
 
     Returns:
         (Q, R, Rd) where Q is (4×4), R is (2×2), Rd is (2×2) or None.
+
+    Raises:
+        ValueError: if any bound is zero, negative or not finite (a zero bound would
+            divide by zero, a NaN would give NaN weights).
     """
+    groups = [('max_state_errors', max_state_errors), ('max_inputs', max_inputs)]
+    if max_input_rates is not None:
+        groups.append(('max_input_rates', max_input_rates))
+    for group, bounds in groups:
+        for key, value in bounds.items():
+            if not (np.isfinite(value) and value > 0.0):
+                raise ValueError(f"Bryson's rule needs a finite bound > 0; "
+                                 f"got {group}['{key}'] = {value}.")
     Q = np.diag([
         1.0 / max_state_errors['x'] ** 2,
         1.0 / max_state_errors['y'] ** 2,
