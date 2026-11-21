@@ -402,6 +402,18 @@ class KinematicMPCCasadi(KinematicMPCBase):
         ubx[n_z + 1:n_zu:self.nu] = delta_bound[1]
         self.lbx, self.ubx = lbx, ubx
 
+    def set_speed_box(self, lower, upper):
+        """Set a separate speed box for each stage k = 1..N (``lower[k]``, ``upper[k]``).
+
+        Stage 0 stays unbounded (it is fixed by the initial-state equality). A later
+        ``set_bounds`` restores one box for every stage.
+        """
+        n_z = self.nx * (self.horizon + 1)
+        lbx, ubx = casadi.DM(self.lbx), casadi.DM(self.ubx)
+        lbx[self.nx + 2:n_z:self.nx] = casadi.DM(np.asarray(lower, dtype=float)[1:])
+        ubx[self.nx + 2:n_z:self.nx] = casadi.DM(np.asarray(upper, dtype=float)[1:])
+        self.lbx, self.ubx = lbx, ubx
+
     def setup_solver(self, cost, constraints, solver_type='nlp',
                      solver_options=None, solver='ipopt', suppress_output=True,
                      use_nlp_interface_for_qp=True, overwrite_c_code=True):

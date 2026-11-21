@@ -9,7 +9,8 @@ from rclpy.executors import ExternalShutdownException
 from ament_index_python.packages import get_package_share_directory
 
 from trajectory_following_ros2.base_tracker import BaseTrajectoryTracker, _make_executor
-from trajectory_following_ros2.backends.base_solver import BaseSolver, SolverResult
+from trajectory_following_ros2.backends.base_solver import (
+    BaseSolver, SolverResult, speed_box_envelope)
 
 from trajectory_following_ros2.casadi.kinematic_mpc_casadi_opti import KinematicMPCCasadiOpti
 from trajectory_following_ros2.casadi.kinematic_mpc_casadi import KinematicMPCCasadi
@@ -46,6 +47,7 @@ class CasAdiSolverAdapter(BaseSolver):
     def __init__(self, controller, use_opti: bool = False,
                  num_obstacles: int = 0, n_obstacle_states: int = 3,
                  solver: str = 'ipopt', vel_bound: Optional[tuple] = None,
+                 acc_bound: Optional[tuple] = None,
                  warn_coupled_weights: bool = False, logger=None,
                  initial_weights: Optional[tuple] = None):
         self._controller = controller
@@ -63,10 +65,14 @@ class CasAdiSolverAdapter(BaseSolver):
         self._obstacle_states: Optional[np.ndarray] = None
         self._n_obs_states = n_obstacle_states
         self._solver_name = solver
-        if vel_bound is not None:
-            self._v_min, self._v_max = vel_bound
-        else:
-            self._v_min, self._v_max = -np.inf, np.inf
+        # The speed box, rewritten per solve by _apply_speed_box; None leaves the box the
+        # controller was built with alone. Without an acceleration box the envelope
+        # cannot ramp, so it degrades to containing v0 at every stage.
+        self._vel_bound = (None if vel_bound is None
+                           else (float(vel_bound[0]), float(vel_bound[1])))
+        self._acc_bound = ((0.0, 0.0) if acc_bound is None
+                           else (float(acc_bound[0]), float(acc_bound[1])))
+        self._vel_box_applied = None
 
     def initialize(self, x0: np.ndarray) -> None:
         pass  # CasADi is ready after construction
@@ -84,7 +90,34 @@ class CasAdiSolverAdapter(BaseSolver):
         # Both formulations hold the boxes as solve-time data (lbx/ubx or Opti
         # parameters), so this takes effect on the solve that follows.
         self._controller.set_bounds(vel_bound, acc_bound, delta_bound)
-        self._v_min, self._v_max = vel_bound
+        self._vel_bound = (float(vel_bound[0]), float(vel_bound[1]))
+        self._acc_bound = (float(acc_bound[0]), float(acc_bound[1]))
+        self._vel_box_applied = None
+
+    def _apply_speed_box(self, v0: float, a_prev: float = 0.0) -> None:
+        """Write the per-stage speed box as a braking envelope from ``v0``.
+
+        The measured speed is passed to the solver unchanged. Clipping it into the
+        box instead (as this adapter once did) is harmless while the box is fixed at
+        launch, but after a live ``max_speed`` drop it tells the NLP the vehicle is
+        already at the new limit: the plan no longer matches the warm start, and in
+        closed loop qrqp went from ~4 ms to 100-1400 ms solves, failed twice and
+        published a -1.35 m/s reverse command while moving forward at ~0.5 m/s.
+
+        With the input-rate slack disabled the jerk rows are hard, so the envelope is
+        built from the deceleration reachable from ``a_prev`` under the jerk bound.
+        """
+        if self._vel_bound is None:
+            return
+        hard = getattr(self._controller, 'hard_input_rate', False)
+        lb, ub = speed_box_envelope(
+            v0, self._vel_bound, self._acc_bound, self._controller.Ts,
+            self._controller.horizon + 1,
+            jerk_bound=self._controller.jerk_bound if hard else None, a_prev=a_prev)
+        box = (tuple(lb), tuple(ub))
+        if box != self._vel_box_applied:
+            self._controller.set_speed_box(lb, ub)
+            self._vel_box_applied = box
 
     def _check_coupled_weights(self, Q, R, Rd, Qf) -> None:
         """Warn when non-diagonal weights meet the sqpmethod path, which slows sharply."""
@@ -111,8 +144,7 @@ class CasAdiSolverAdapter(BaseSolver):
         # xref: (4, N+1); u_prev: (2,)
         self._sync_bounds()
         x0 = np.array(x0, dtype=float).copy()
-        if hasattr(self, '_v_min') and hasattr(self, '_v_max'):
-            x0[2] = np.clip(x0[2], self._v_min, self._v_max)
+        self._apply_speed_box(x0[2], float(u_prev[0]))
 
         if not self._use_opti and not self._warmstart:
             n = getattr(self._controller, 'horizon', xref.shape[1] - 1)
@@ -464,6 +496,7 @@ class KinematicCoupledCasadi(BaseTrajectoryTracker):
             n_obstacle_states=3,
             solver=solver,
             vel_bound=(self.MIN_SPEED, self.MAX_SPEED),
+            acc_bound=(self.MAX_DECEL, self.MAX_ACCEL),
             warn_coupled_weights=(not use_opti and solver_type == 'quad'),
             logger=self.get_logger(),
             initial_weights=(self.Q, self.R, self.Rd, self.Qf))

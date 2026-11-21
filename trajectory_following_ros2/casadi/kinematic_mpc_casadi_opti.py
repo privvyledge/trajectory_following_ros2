@@ -67,6 +67,11 @@ class KinematicMPCCasadiOpti(object):
         # parameters carrying these values, so set_weights takes effect without a rebuild.
         self._store_weights(Q, R, Rd, Qf)
         self.P_u_rate = casadi.diag(slack_weights_u_rate) if slack_weights_u_rate is not None else casadi.DM.zeros(self.nu, self.nu)  # >= 0,should be small, for soft constraints and large for hard constraints. 0 to disable slack
+        # The input-rate rows are hard exactly when their slack is disabled.
+        jerk = (-1.5, 1.5) if jerk_bound is None else jerk_bound  # as constraints_setup
+        self.jerk_bound = (float(jerk[0]), float(jerk[1]))
+        self.hard_input_rate = bool(casadi.is_equal(
+            self.P_u_rate, casadi.DM.zeros(self.nu, self.nu)))
         self.V_scale_u_rate = casadi.diag(slack_scale_u_rate) if slack_scale_u_rate is not None else casadi.DM.eye(self.nu)  # should be identity in most cases
         # set the positive slack upper bound
         if slack_upper_bound_u_rate is not None and isinstance(slack_upper_bound_u_rate, (list, tuple, np.ndarray)):
@@ -203,8 +208,10 @@ class KinematicMPCCasadiOpti(object):
         self._apply_weights()
 
         # Speed/acceleration/steering boxes as (lower, upper) parameters, so set_bounds
-        # needs no rebuild either. constraints_setup assigns their values.
-        self.vel_bound_p = mpc.parameter(2)
+        # needs no rebuild either. constraints_setup assigns their values. The speed box
+        # is per stage (0..N) so set_speed_box can bring an out-of-box speed back in.
+        self.vel_lb_p = mpc.parameter(horizon + 1)
+        self.vel_ub_p = mpc.parameter(horizon + 1)
         self.acc_bound_p = mpc.parameter(2)
         self.delta_bound_p = mpc.parameter(2)
 
@@ -351,8 +358,7 @@ class KinematicMPCCasadiOpti(object):
 
         # state constraints
         self.set_bounds(vel_bound, acc_bound, delta_bound)
-        self.mpc.subject_to(self.mpc.bounded(
-            self.vel_bound_p[0], self.v_dv, self.vel_bound_p[1]))
+        self.mpc.subject_to(self.mpc.bounded(self.vel_lb_p, self.v_dv, self.vel_ub_p))
         self.mpc.subject_to(self.mpc.bounded(-2 * casadi.pi, self.psi_dv, 2 * casadi.pi))
 
         # Input Bound Constraints
@@ -711,9 +717,18 @@ class KinematicMPCCasadiOpti(object):
 
     def set_bounds(self, vel_bound, acc_bound, delta_bound):
         """Set the speed, acceleration and steering boxes (Opti parameters, no rebuild)."""
-        self.mpc.set_value(self.vel_bound_p, list(vel_bound))
+        n = self.horizon + 1
+        self.set_speed_box([vel_bound[0]] * n, [vel_bound[1]] * n)
         self.mpc.set_value(self.acc_bound_p, list(acc_bound))
         self.mpc.set_value(self.delta_bound_p, list(delta_bound))
+
+    def set_speed_box(self, lower, upper):
+        """Set a separate speed box for each stage k = 0..N (``lower[k]``, ``upper[k]``).
+
+        Stage 0 is bounded here too, so its box must contain the initial speed.
+        """
+        self.mpc.set_value(self.vel_lb_p, [float(v) for v in lower])
+        self.mpc.set_value(self.vel_ub_p, [float(v) for v in upper])
 
     def reset(self, z0=None):
         if z0 is None:

@@ -27,6 +27,91 @@ class SolverResult:
     requires_immediate_stop: bool = False  # unsafe iterate; never bridge with last command
 
 
+#: Fraction of the acceleration limits a plan must at least use to bring an
+#: out-of-box speed back inside the speed box (see ``speed_box_envelope``).
+SPEED_RECOVERY_FRACTION = 0.5
+
+
+def _envelope(v0, vel_bound, v_brake, v_push, fraction):
+    """Speed box that demands ``fraction`` of the reachable change toward ``vel_bound``."""
+    lo, hi = float(vel_bound[0]), float(vel_bound[1])
+    ub = np.maximum(hi, v_brake + (1.0 - fraction) * np.maximum(0.0, v0 - v_brake))
+    lb = np.minimum(lo, v_push - (1.0 - fraction) * np.maximum(0.0, v_push - v0))
+    return lb, ub
+
+
+def speed_box_envelope(v0, vel_bound, acc_bound, dt, n_stages,
+                       fraction=SPEED_RECOVERY_FRACTION, jerk_bound=None, a_prev=0.0,
+                       stage0_acc_bound=None):
+    """Per-stage speed box for stages ``k = 0..n_stages-1`` that a plan from ``v0`` can meet.
+
+    After a live ``max_speed`` drop below the measured speed ``v0`` the true box is
+    unreachable at stage 1 (a drop from 1.4 to 1.0 m/s at -3 m/s^2 and 0.05 s gave acados
+    status 4). Widening the box to contain ``v0`` at every stage is feasible but lets
+    the plan hold ``v0`` indefinitely: measured in closed loop, a drop from 0.73 to
+    0.25 m/s left the plan parked at ~0.41 m/s with zero acceleration, because the box
+    never tightens while the speed does not fall. Instead, with ``v_brake[k]`` the
+    hardest braking the input limits allow, the upper bound at stage k is
+
+        max(hi, v_brake[k] + (1 - fraction) * max(0, v0 - v_brake[k]))
+
+    i.e. the plan must shed at least ``fraction`` of the speed it could shed. The
+    braking trajectory itself always satisfies it, and the plan is forced inside the
+    true box in bounded time. Without a jerk bound ``v_brake[k] = v0 - |a_min| k dt``,
+    so the bound is ``max(hi, v0 - fraction |a_min| k dt)``. With a hard jerk bound the
+    deceleration ramps from ``a_prev`` and the envelope follows, so it stays reachable.
+    The lower bound mirrors it with ``a_max`` for a speed below ``lo`` (e.g. reversing
+    faster than a raised ``min_speed``). Whenever braking can hold the box, both reduce
+    to ``(lo, hi)``.
+
+    :param v0: measured speed [m/s].
+    :param vel_bound: ``(lo, hi)`` speed box [m/s].
+    :param acc_bound: finite ``(a_min, a_max)`` acceleration box [m/s^2], a_min <= 0.
+    :param dt: stage spacing of the OCP grid [s] (not necessarily the control period).
+    :param n_stages: number of stages to return, starting at stage 0.
+    :param fraction: share of the reachable speed change the envelope demands, in (0, 1).
+    :param jerk_bound: ``(j_min, j_max)`` hard bound on the input change per second
+        [m/s^3], or None when the acceleration rate is free (or only softly bounded).
+    :param a_prev: acceleration applied on the previous tick [m/s^2]; used only with
+        ``jerk_bound``.
+    :param stage0_acc_bound: ``(lo, hi)`` acceleration box of stage 0 alone, when it is
+        narrower than ``acc_bound`` (a per-tick slew bound around the last command).
+    :return: ``(lb, ub)`` arrays of length ``n_stages``.
+    """
+    a_min, a_max = float(acc_bound[0]), float(acc_bound[1])
+    v0, dt = float(v0), float(dt)
+    steps = np.arange(1, n_stages, dtype=float)
+
+    def _extreme(a_limit, jerk):
+        # Speed under the hardest push toward a_limit: a_i for stages i = 0..n-2.
+        if jerk is None or not np.isfinite(jerk):
+            accel = np.full(steps.size, a_limit)
+        else:
+            accel = np.clip(a_prev + jerk * dt * steps, a_min, a_max)
+        if stage0_acc_bound is not None and accel.size:
+            accel[0] = np.clip(accel[0], *map(float, stage0_acc_bound))
+        return v0 + dt * np.concatenate(([0.0], np.cumsum(accel)))
+
+    j_min, j_max = (None, None) if jerk_bound is None else jerk_bound
+    return _envelope(v0, vel_bound, _extreme(a_min, j_min), _extreme(a_max, j_max),
+                     fraction)
+
+
+def speed_box_envelope_at(v0, vel_bound, acc_bound, times, fraction=SPEED_RECOVERY_FRACTION):
+    """``speed_box_envelope`` at arbitrary times ``t >= 0`` after ``v0`` (no rate bound).
+
+    For a discretization that bounds the speed between grid points (collocation), each
+    point must take the envelope at its own time: the envelope of the interval's end
+    would cut points early in the interval that no admissible deceleration reaches,
+    and the envelope of its start lets the plan coast through the first interval.
+
+    :return: ``(lb, ub)`` arrays shaped like ``times``.
+    """
+    v0, t = float(v0), np.asarray(times, dtype=float)
+    return _envelope(v0, vel_bound, v0 + float(acc_bound[0]) * t,
+                     v0 + float(acc_bound[1]) * t, fraction)
+
+
 class BaseSolver(ABC):
     """Abstract interface that every MPC backend adapter must implement."""
 

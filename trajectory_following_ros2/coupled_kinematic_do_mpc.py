@@ -7,19 +7,25 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 
 from trajectory_following_ros2.base_tracker import BaseTrajectoryTracker, _make_executor
-from trajectory_following_ros2.backends.base_solver import BaseSolver, SolverResult
+from trajectory_following_ros2.backends.base_solver import (
+    BaseSolver, SolverResult, speed_box_envelope_at)
 from trajectory_following_ros2.do_mpc.mpc_setup import initialize_mpc_problem
 
 
 class DoMpcSolverAdapter(BaseSolver):
     """Wraps the do-mpc Controller to conform to BaseSolver."""
 
-    def __init__(self, controller, vel_bound=None):
+    def __init__(self, controller, vel_bound=None, acc_bound=None):
         self._controller = controller
         # The built speed box, rewritten per solve by _apply_speed_box; None leaves it.
+        # Without an acceleration box the envelope cannot ramp, so it degrades to
+        # containing v0 at every stage.
         self._vel_bound = (None if vel_bound is None
                            else (float(vel_bound[0]), float(vel_bound[1])))
+        self._acc_bound = ((0.0, 0.0) if acc_bound is None
+                           else (float(acc_bound[0]), float(acc_bound[1])))
         self._vel_box_applied = None
+        self._point_times = None  # state_point_times(), fixed once the NLP is built
 
     def initialize(self, x0: np.ndarray) -> None:
         self._controller.mpc.x0 = x0.reshape(-1, 1)
@@ -34,21 +40,29 @@ class DoMpcSolverAdapter(BaseSolver):
     def _apply_bounds(self, vel_bound, acc_bound, delta_bound) -> None:
         self._controller.set_bounds(vel_bound, acc_bound, delta_bound)
         self._vel_bound = (float(vel_bound[0]), float(vel_bound[1]))
+        self._acc_bound = (float(acc_bound[0]), float(acc_bound[1]))
         self._vel_box_applied = None
 
     def _apply_speed_box(self, v0: float) -> None:
-        """Widen the speed box just enough to contain the measured speed ``v0``.
+        """Write the stage 1..N-1 speed box as a braking envelope from ``v0``.
 
-        A box ``v0`` is outside of can be unreachable at stage 1 (e.g. right after a
-        live max_speed drop), which makes the NLP infeasible; holding ``v0`` always
-        satisfies the widened box, and the capped reference brings the speed down.
+        Same envelope as the other backends (reachable, and tight enough that the plan
+        must slow down after a live ``max_speed`` drop), evaluated at the time of each
+        collocation point (``speed_box_envelope_at``). One box per stage would either
+        cut the points just after ``t_{k-1}`` (envelope at ``t_k``: infeasible) or let
+        stage 1 hold ``v0`` (envelope at ``t_{k-1}``): coasting through the first
+        interval stays feasible on every tick, and that first command is the one
+        applied, so the speed never falls.
         """
         if self._vel_bound is None:
             return
-        lo, hi = self._vel_bound
-        box = (min(lo, float(v0)), max(hi, float(v0)))
+        if self._point_times is None:
+            self._point_times = self._controller.state_point_times()
+        lb, ub = speed_box_envelope_at(v0, self._vel_bound, self._acc_bound,
+                                       self._point_times)
+        box = (lb.tobytes(), ub.tobytes())
         if box != self._vel_box_applied:
-            self._controller.set_speed_bound(*box)
+            self._controller.set_speed_bound_points(lb, ub)
             self._vel_box_applied = box
 
     def solve(self, x0: np.ndarray, xref: np.ndarray,
@@ -163,7 +177,8 @@ class KinematicCoupledDoMpc(BaseTrajectoryTracker):
         )
 
         self.get_logger().info(f'do_mpc MPC built (model_type={model_type}).')
-        return DoMpcSolverAdapter(controller, vel_bound=(self.MIN_SPEED, self.MAX_SPEED))
+        return DoMpcSolverAdapter(controller, vel_bound=(self.MIN_SPEED, self.MAX_SPEED),
+                                  acc_bound=(self.MAX_DECEL, self.MAX_ACCEL))
 
 
 def main(args=None):

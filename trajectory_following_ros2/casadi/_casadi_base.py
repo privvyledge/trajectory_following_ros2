@@ -65,6 +65,11 @@ class KinematicMPCBase(ABC):
         self.P_u_rate = (casadi.diag(slack_weights_u_rate)
                          if slack_weights_u_rate is not None
                          else casadi.DM.zeros(self.nu, self.nu))
+        # The input-rate rows are hard exactly when their slack is disabled.
+        jerk = (-1.5, 1.5) if jerk_bound is None else jerk_bound  # as constraints_setup
+        self.jerk_bound = (float(jerk[0]), float(jerk[1]))
+        self.hard_input_rate = bool(casadi.is_equal(
+            self.P_u_rate, casadi.DM.zeros(self.nu, self.nu)))
         self.V_scale_u_rate = (casadi.diag(slack_scale_u_rate)
                                if slack_scale_u_rate is not None
                                else casadi.DM.eye(self.nu))

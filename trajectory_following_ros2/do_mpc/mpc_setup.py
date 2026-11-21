@@ -305,6 +305,43 @@ class MPC(object):
         self.mpc.bounds['lower', '_x', 'vel'] = lower
         self.mpc.bounds['upper', '_x', 'vel'] = upper
 
+    def state_point_times(self):
+        """Time [s] after x0 of every stored state point of stages 1..N-1, shape (N-1, P).
+
+        ``_x[k]`` of a continuous model holds the collocation points of the interval
+        ``(t_{k-1}, t_k]`` (the first finite element's start is x_{k-1} itself and is not
+        stored), then the interpolated end state and the stage state, both at ``t_k``. A
+        discrete model stores the stage state alone.
+        """
+        if self.model.model_type == 'discrete':
+            offsets = [self.Ts]
+        else:
+            settings = self.mpc.settings
+            deg, ni = settings.collocation_deg, settings.collocation_ni
+            tau = [0.0] + list(casadi.collocation_points(deg, settings.collocation_type))
+            h = self.Ts / ni
+            offsets = [h * (i + tau[j]) for i in range(ni)
+                       for j in range(1 if i == 0 else 0, deg + 1)]
+            offsets += [self.Ts, self.Ts]
+        n_points = self.mpc.lb_opt_x['_x', 1, 0].__len__()
+        if len(offsets) != n_points:
+            raise RuntimeError(f'do-mpc stores {n_points} state points per stage, '
+                               f'expected {len(offsets)}')
+        k = np.arange(1, self.horizon, dtype=float)[:, None]
+        return (k - 1.0) * self.Ts + np.asarray(offsets, dtype=float)[None, :]
+
+    def set_speed_bound_points(self, lower, upper):
+        """Set the speed box of each state point of stages 1..N-1, shaped as ``state_point_times``.
+
+        A later ``bounds`` assignment (``set_speed_bound``/``set_bounds``) rewrites all
+        stages again.
+        """
+        lower, upper = np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+        for k in range(1, self.horizon):
+            for p in range(lower.shape[1]):
+                self.mpc.lb_opt_x['_x', k, :, p, 'vel'] = lower[k - 1, p]
+                self.mpc.ub_opt_x['_x', k, :, p, 'vel'] = upper[k - 1, p]
+
     def get_control(self, x0):
 
         # # update current waypoint

@@ -9,7 +9,8 @@ from unittest import mock
 import numpy as np
 import pytest
 
-from trajectory_following_ros2.backends.base_solver import BaseSolver
+from trajectory_following_ros2.backends.base_solver import (
+    BaseSolver, speed_box_envelope, speed_box_envelope_at)
 from trajectory_following_ros2.base_tracker import BaseTrajectoryTracker
 
 
@@ -119,9 +120,132 @@ def test_bounds_wait_for_the_next_solve_and_are_not_lost():
     assert [b[0] for b in s.applied] == [(0.0, 1.0), (0.0, 2.0)]
 
 
-# ----------------------------------------------------------------------------- backends
+# ----------------------------------------------------------------------------- envelope
 
 H, DT = 10, 0.1
+
+
+def test_envelope_is_the_true_box_when_the_speed_is_inside_it():
+    lb, ub = speed_box_envelope(0.3, (-1.5, 0.5), (-3.0, 3.0), 0.1, 5)
+    np.testing.assert_array_equal(lb, -1.5)
+    np.testing.assert_array_equal(ub, 0.5)
+
+
+def test_envelope_forces_a_braking_ramp_after_a_drop():
+    lb, ub = speed_box_envelope(1.4, (-1.5, 0.5), (-3.0, 3.0), 0.1, 10)
+    # Half the decel limit: 0.15 m/s per 0.1 s stage, floored at the new limit.
+    np.testing.assert_allclose(ub, np.maximum(0.5, 1.4 - 0.15 * np.arange(10)))
+    assert ub[0] == 1.4 and ub[-1] == 0.5
+    np.testing.assert_array_equal(lb, -1.5)
+
+
+def test_envelope_mirrors_for_a_raised_reverse_limit():
+    lb, ub = speed_box_envelope(-2.0, (-1.0, 1.5), (-3.0, 2.0), 0.1, 6)
+    np.testing.assert_allclose(lb, np.minimum(-1.0, -2.0 + 0.1 * np.arange(6)))
+    np.testing.assert_array_equal(ub, 1.5)
+
+
+def test_envelope_without_an_accel_box_contains_v0_at_every_stage():
+    lb, ub = speed_box_envelope(1.4, (-1.5, 0.5), (0.0, 0.0), 0.1, 4)
+    np.testing.assert_array_equal(ub, 1.4)
+
+
+def test_envelope_under_a_hard_jerk_bound_stays_reachable():
+    # From a_prev = +1, deceleration ramps at 10 m/s^3: a = 0, -1, -2, -3, -3, ...
+    lb, ub = speed_box_envelope(1.4, (-1.5, 0.5), (-3.0, 3.0), 0.1, 7,
+                                jerk_bound=(-10.0, 10.0), a_prev=1.0)
+    v_brake = 1.4 + 0.1 * np.concatenate(([0.0], np.cumsum([0.0, -1.0, -2.0, -3.0, -3.0, -3.0])))
+    np.testing.assert_allclose(ub, np.maximum(0.5, v_brake + 0.5 * (1.4 - v_brake)))
+    assert np.all(ub >= v_brake - 1e-12)  # the hardest braking plan always fits
+    assert ub[1] == pytest.approx(1.4)  # a = 0 is the most the first step can brake
+
+
+def test_envelope_respects_a_narrower_stage0_accel_box():
+    # A slew box around a_prev = +3 lets stage 0 brake to +2.9 at most.
+    lb, ub = speed_box_envelope(1.4, (-1.5, 0.5), (-3.0, 3.0), 0.1, 4,
+                                stage0_acc_bound=(2.9, 3.0))
+    v_brake = 1.4 + 0.1 * np.array([0.0, 2.9, 2.9 - 3.0, 2.9 - 6.0])
+    np.testing.assert_allclose(ub, np.maximum(0.5, v_brake + 0.5 * np.maximum(0, 1.4 - v_brake)))
+    assert ub[1] > 1.4  # stage 1 cannot be below v0, so neither is its bound
+
+
+def test_envelope_at_times_matches_the_stage_envelope_on_the_grid():
+    times = DT * np.arange(6)
+    np.testing.assert_allclose(
+        speed_box_envelope_at(1.4, (-1.5, 0.5), (-3.0, 2.0), times),
+        speed_box_envelope(1.4, (-1.5, 0.5), (-3.0, 2.0), DT, 6))
+
+
+# ----------------------------------------------------------------------------- backends
+
+
+def _drop_problem():
+    """Cruise at 1.4 m/s with a reference that still pulls forward at 3 m/s.
+
+    This is the closed-loop failure case: the cost wants speed, so only the speed box
+    can make the plan slow down after a live ``max_speed`` drop to 0.5 m/s.
+    """
+    x0 = np.array([0.0, 0.0, 1.4, 0.0])
+    xref = np.zeros((4, H + 1))
+    xref[2] = 3.0
+    xref[0] = 1.4 * DT + np.arange(H + 1) * 3.0 * DT
+    return x0, xref, np.zeros(2)
+
+
+def _assert_plan_within(x_sequence, v0, envelope, last=H - 1):
+    """``last`` is the last bounded stage: N for CasADi, N-1 for acados and do-mpc."""
+    v = np.asarray(x_sequence[2], dtype=float)
+    assert v[0] == pytest.approx(v0)  # the measured speed reaches the solver unclipped
+    assert v[1] < v0 - 1e-3  # the applied first command brakes; holding v0 is excluded
+    assert np.all(v[1:last + 1] <= envelope[1:last + 1] + 1e-5)
+    assert np.all(np.diff(v[:H]) <= 1e-5)  # it slows down, against a reference at 3 m/s
+
+
+def _assert_plan_brakes_to(x_sequence, v0, hi, decel, last=H - 1):
+    envelope = np.maximum(hi, v0 - 0.5 * decel * DT * np.arange(H + 1))
+    _assert_plan_within(x_sequence, v0, envelope, last)
+    assert x_sequence[2][H - 1] <= hi + 1e-5
+
+
+def _drive_after_a_drop(adapter, hi=0.5, ticks=6):
+    """Cruise one tick, drop ``max_speed`` to ``hi``, then apply the plan for ``ticks``.
+
+    The plant is the solver's own one-step prediction, so the measured speed is the
+    plan's stage 1 and only the applied first command can move it. Returns the
+    measured speeds, starting with the speed at the drop. Six ticks at half of
+    -3 m/s^2 bring 1.4 m/s down to 0.5; the run stops there because qrqp returns
+    ``Search_Direction_Becomes_Too_Small`` now and then while the speed sits exactly
+    on an active bound, with or without a live change.
+    """
+    x, _, u_prev = _drop_problem()
+
+    def _ref(x):
+        xref = np.zeros((4, H + 1))
+        xref[2] = 3.0
+        xref[0] = x[0] + 1.4 * DT + np.arange(H + 1) * 3.0 * DT
+        return xref
+
+    cruise = adapter.solve(x, _ref(x), u_prev)
+    assert cruise.is_optimal, cruise.status
+    u_prev = np.array([cruise.accel_cmd, cruise.steering_cmd])
+    assert u_prev[0] > 0.5  # accelerating toward 3 m/s when the limit drops
+    assert adapter.set_bounds((-1.5, hi), (-3.0, 3.0), (-0.4, 0.4))
+    speeds = [x[2]]
+    for _ in range(ticks):
+        result = adapter.solve(x, _ref(x), u_prev)
+        assert result.is_optimal, result.status
+        x = np.asarray(result.x_sequence[:, 1], dtype=float)
+        u_prev = np.array([result.accel_cmd, result.steering_cmd])
+        speeds.append(x[2])
+    return np.array(speeds), result
+
+
+def _assert_speed_follows_the_drop(speeds, hi=0.5, decel=3.0):
+    """Each tick sheds at least half the reachable speed until the new limit holds."""
+    over = speeds[:-1] > hi + 1e-4
+    np.testing.assert_array_less(
+        speeds[1:][over], np.maximum(hi, speeds[:-1][over] - 0.5 * decel * DT) + 1e-4)
+    assert speeds[-1] <= hi + 1e-4
 
 
 def _accelerate_problem():
@@ -161,6 +285,72 @@ def test_casadi_live_speed_bound_limits_the_plan(use_opti, tmp_path):
     assert capped.is_optimal
     assert capped.x_sequence[2, 1:].max() <= 1.2 + 1e-6
     assert capped.u_sequence[0].max() <= 1.0 + 1e-6
+
+
+@pytest.mark.parametrize('rate_slack', [[1.0, 1.0], None], ids=['soft_rate', 'hard_rate'])
+@pytest.mark.parametrize('use_opti,solver_type,solver', [
+    (False, 'nlp', 'ipopt'), (False, 'quad', 'qrqp'), (True, 'nlp', 'ipopt')])
+def test_casadi_plan_brakes_after_a_live_drop(use_opti, solver_type, solver, rate_slack,
+                                              tmp_path):
+    """Soft rate rows are the node default (``slack_weights_input_rate`` [1, 1])."""
+    from trajectory_following_ros2.casadi.kinematic_mpc_casadi import KinematicMPCCasadi
+    from trajectory_following_ros2.casadi.kinematic_mpc_casadi_opti import (
+        KinematicMPCCasadiOpti)
+    from trajectory_following_ros2.coupled_kinematic_casadi import CasAdiSolverAdapter
+    kwargs = dict(horizon=H, sample_time=DT, wheelbase=0.256,
+                  x0=np.zeros((4, 1)), u0=np.zeros((2, 1)),
+                  Q=np.diag([10.0, 10.0, 10.0, 1.0]), R=np.diag([0.01, 0.01]),
+                  Qf=np.diag([10.0, 10.0, 10.0, 1.0]), Rd=np.diag([0.01, 0.01]),
+                  vel_bound=(-1.5, 1.5), acc_bound=(-3.0, 3.0),
+                  jerk_bound=(-1.5, 1.5),
+                  solver_type=solver_type, solver=solver, max_iter=200,
+                  slack_weights_u_rate=rate_slack)
+    if use_opti:
+        ctrl = KinematicMPCCasadiOpti(**kwargs)
+    else:
+        ctrl = KinematicMPCCasadi(code_gen_directory=str(tmp_path), **kwargs)
+    assert ctrl.hard_input_rate == (rate_slack is None)
+    adapter = CasAdiSolverAdapter(ctrl, use_opti=use_opti, solver=solver,
+                                  vel_bound=(-1.5, 1.5), acc_bound=(-3.0, 3.0))
+    x0, xref, u_prev = _drop_problem()
+    assert adapter.set_bounds((-1.5, 0.5), (-3.0, 3.0), (-0.4, 0.4))
+    result = adapter.solve(x0, xref, u_prev)
+    assert result.is_optimal, result.status
+    if rate_slack is None:
+        # 1.5 m/s^3 lets the deceleration grow by only 0.15 m/s^2 per stage.
+        _, envelope = speed_box_envelope(1.4, (-1.5, 0.5), (-3.0, 3.0), DT, H + 1,
+                                         jerk_bound=(-1.5, 1.5), a_prev=0.0)
+        _assert_plan_within(result.x_sequence, 1.4, envelope, last=H)
+        assert result.accel_cmd < 0.0
+    else:
+        _assert_plan_brakes_to(result.x_sequence, 1.4, 0.5, 3.0, last=H)
+        assert result.accel_cmd < -1.0  # the applied command brakes, not just the tail
+
+
+@pytest.mark.parametrize('use_opti,solver_type,solver', [
+    (False, 'nlp', 'ipopt'), (False, 'quad', 'qrqp'), (True, 'nlp', 'ipopt')])
+def test_casadi_speed_follows_a_live_drop_in_closed_loop(use_opti, solver_type, solver,
+                                                         tmp_path):
+    from trajectory_following_ros2.casadi.kinematic_mpc_casadi import KinematicMPCCasadi
+    from trajectory_following_ros2.casadi.kinematic_mpc_casadi_opti import (
+        KinematicMPCCasadiOpti)
+    from trajectory_following_ros2.coupled_kinematic_casadi import CasAdiSolverAdapter
+    kwargs = dict(horizon=H, sample_time=DT, wheelbase=0.256,
+                  x0=np.zeros((4, 1)), u0=np.zeros((2, 1)),
+                  Q=np.diag([10.0, 10.0, 10.0, 1.0]), R=np.diag([0.01, 0.01]),
+                  Qf=np.diag([10.0, 10.0, 10.0, 1.0]), Rd=np.diag([0.01, 0.01]),
+                  vel_bound=(-1.5, 1.5), acc_bound=(-3.0, 3.0), jerk_bound=(-1.5, 1.5),
+                  solver_type=solver_type, solver=solver, max_iter=200,
+                  slack_weights_u_rate=[1.0, 1.0])
+    if use_opti:
+        ctrl = KinematicMPCCasadiOpti(**kwargs)
+    else:
+        ctrl = KinematicMPCCasadi(code_gen_directory=str(tmp_path), **kwargs)
+    adapter = CasAdiSolverAdapter(ctrl, use_opti=use_opti, solver=solver,
+                                  vel_bound=(-1.5, 1.5), acc_bound=(-3.0, 3.0))
+    speeds, last = _drive_after_a_drop(adapter)
+    _assert_speed_follows_the_drop(speeds)
+    assert np.all(np.asarray(last.x_sequence[2][1:]) <= 0.5 + 1e-5)  # stage N included
 
 
 def test_casadi_function_formulation_keeps_stage0_speed_unbounded(tmp_path):
@@ -206,15 +396,12 @@ def test_acados_bounds_are_written_per_stage():
     np.testing.assert_allclose(adapter._stage0_ubu, [1.0, 0.1])
 
 
-def test_acados_speed_box_widens_to_contain_the_measured_speed():
+def test_acados_speed_box_contains_the_measured_speed_without_an_accel_box():
     from trajectory_following_ros2.coupled_kinematic_acados import AcadosSolverAdapter
     ocp = mock.MagicMock()
     adapter = AcadosSolverAdapter(ocp, horizon=4, wheelbase=0.256, dt=DT,
-                                  vel_bound=(-1.5, 1.5), suppress_solver_output=False)
-    adapter.set_bounds((-1.5, 0.5), (-3.0, 3.0), (-0.4, 0.4))
-    adapter._sync_bounds()
-    ocp.reset_mock()
-    adapter._apply_speed_box(1.4)  # still faster than the new limit
+                                  vel_bound=(-1.5, 0.5), suppress_solver_output=False)
+    adapter._apply_speed_box(1.4)  # faster than the limit, input box never given
     ubx = [np.asarray(c.args[2]) for c in ocp.constraints_set.call_args_list if c.args[1] == 'ubx']
     lbx = [np.asarray(c.args[2]) for c in ocp.constraints_set.call_args_list if c.args[1] == 'lbx']
     assert len(ubx) == 3 and all(u == [1.4] for u in ubx) and all(lb == [-1.5] for lb in lbx)
@@ -224,6 +411,53 @@ def test_acados_speed_box_widens_to_contain_the_measured_speed():
     adapter._apply_speed_box(0.2)  # back inside: the true box again
     assert all(np.asarray(c.args[2]) == [0.5] for c in ocp.constraints_set.call_args_list
                if c.args[1] == 'ubx')
+
+
+def test_acados_speed_box_is_a_braking_envelope_with_an_accel_box():
+    from trajectory_following_ros2.coupled_kinematic_acados import AcadosSolverAdapter
+    ocp = mock.MagicMock()
+    adapter = AcadosSolverAdapter(ocp, horizon=4, wheelbase=0.256, dt=DT,
+                                  u_min=np.array([-3.0, -0.4]), u_max=np.array([3.0, 0.4]),
+                                  vel_bound=(-1.5, 1.5), suppress_solver_output=False)
+    adapter.set_bounds((-1.5, 0.5), (-3.0, 3.0), (-0.4, 0.4))
+    adapter._sync_bounds()
+    ocp.reset_mock()
+    adapter._apply_speed_box(1.4)
+    ubx = {c.args[0]: float(np.asarray(c.args[2])[0])
+           for c in ocp.constraints_set.call_args_list if c.args[1] == 'ubx'}
+    assert ubx == pytest.approx({1: 1.25, 2: 1.10, 3: 0.95})
+
+
+def test_acados_envelope_uses_the_ocp_step_not_the_control_period():
+    from trajectory_following_ros2.coupled_kinematic_acados import AcadosSolverAdapter
+    ocp = mock.MagicMock()
+    # prediction_time 0.5 s over N = 25 gives a 0.02 s grid under a 0.05 s control loop;
+    # an envelope on 0.05 s would demand -3.75 m/s^2 per grid step.
+    adapter = AcadosSolverAdapter(ocp, horizon=4, wheelbase=0.256, dt=0.05, ocp_dt=0.02,
+                                  u_min=np.array([-3.0, -0.4]), u_max=np.array([3.0, 0.4]),
+                                  vel_bound=(-1.5, 0.5), suppress_solver_output=False)
+    adapter._apply_speed_box(1.4)
+    ubx = {c.args[0]: float(np.asarray(c.args[2])[0])
+           for c in ocp.constraints_set.call_args_list if c.args[1] == 'ubx'}
+    assert ubx == pytest.approx({1: 1.37, 2: 1.34, 3: 1.31})
+
+
+def test_acados_envelope_respects_a_finite_stage0_accel_slew():
+    from trajectory_following_ros2.coupled_kinematic_acados import AcadosSolverAdapter
+    ocp = mock.MagicMock()
+    adapter = AcadosSolverAdapter(ocp, horizon=4, wheelbase=0.256, dt=DT,
+                                  u_min=np.array([-3.0, -0.4]), u_max=np.array([3.0, 0.4]),
+                                  rate_max=np.array([1.0, 1.0]),
+                                  vel_bound=(-1.5, 0.5), suppress_solver_output=False)
+    ocp.solve.side_effect = RuntimeError('stop after the bounds are written')
+    with pytest.raises(RuntimeError):  # solve() writes the slew box, then the envelope
+        adapter.solve(np.array([0.0, 0.0, 1.4, 0.0]), np.zeros((4, 5)), np.array([3.0, 0.0]))
+    ubx = {c.args[0]: float(np.asarray(c.args[2])[0])
+           for c in ocp.constraints_set.call_args_list if c.args[1] == 'ubx'}
+    # Stage 0 brakes to +2.9 m/s^2 at most, so stage 1 cannot be held below v0.
+    v_brake = 1.4 + DT * np.cumsum([2.9, -3.0, -3.0])
+    expected = v_brake + 0.5 * np.maximum(0.0, 1.4 - v_brake)
+    assert [ubx[k] for k in (1, 2, 3)] == pytest.approx(list(np.maximum(0.5, expected)))
 
 
 def test_dompc_stays_feasible_after_a_live_speed_drop():
@@ -244,6 +478,49 @@ def test_dompc_stays_feasible_after_a_live_speed_drop():
     result = adapter.solve(x0, xref, np.zeros(2))
     assert result.is_optimal
     assert result.x_sequence[2, -1] < 1.4  # the cost still brings the speed down
+
+
+@pytest.mark.parametrize('model_type', ['discrete', 'continuous'])
+def test_dompc_plan_brakes_after_a_live_drop(model_type):
+    from trajectory_following_ros2.coupled_kinematic_do_mpc import DoMpcSolverAdapter
+    from trajectory_following_ros2.do_mpc.mpc_setup import initialize_mpc_problem
+    _, ctrl, _ = initialize_mpc_problem(
+        reference_path=None, horizon=H, sample_time=DT, Q=np.diag([10.0, 10.0, 10.0, 1.0]),
+        R=np.diag([0.01, 0.01]), Qf=np.diag([10.0, 10.0, 10.0, 1.0]), Rd=np.diag([0.01, 0.01]),
+        vel_min=-1.5, vel_max=1.5, acc_min=-3.0, acc_max=3.0, model_type=model_type,
+        compile_model=False, jit_compilation=False, max_iterations=300)
+    adapter = DoMpcSolverAdapter(ctrl, vel_bound=(-1.5, 1.5), acc_bound=(-3.0, 3.0))
+    x0, xref, u_prev = _drop_problem()
+    adapter.initialize(x0)
+    adapter.set_bounds((-1.5, 0.5), (-3.0, 3.0), (-0.4, 0.4))
+    result = adapter.solve(x0, xref, u_prev)
+    assert result.is_optimal
+    _assert_plan_brakes_to(result.x_sequence, 1.4, 0.5, 3.0)
+    mpc = ctrl.mpc
+    times = ctrl.state_point_times()
+    _, ub = speed_box_envelope_at(1.4, (-1.5, 0.5), (-3.0, 3.0), times)
+    for k in range(1, H):
+        v = np.array([float(mpc.opt_x_num['_x', k, 0, p, 'vel']) for p in range(times.shape[1])])
+        assert np.all(v <= ub[k - 1] + 1e-5)  # every collocation point, at its own time
+        # Speed is linear in time within a stage (v' = a), which pins the point times.
+        a = float(mpc.opt_x_num['_u', k - 1, 0, 'acc'])
+        np.testing.assert_allclose(v, result.x_sequence[2][k - 1] + a * (times[k - 1] - (k - 1) * DT),
+                                   atol=1e-6)
+
+
+@pytest.mark.parametrize('model_type', ['discrete', 'continuous'])
+def test_dompc_speed_follows_a_live_drop_in_closed_loop(model_type):
+    from trajectory_following_ros2.coupled_kinematic_do_mpc import DoMpcSolverAdapter
+    from trajectory_following_ros2.do_mpc.mpc_setup import initialize_mpc_problem
+    _, ctrl, _ = initialize_mpc_problem(
+        reference_path=None, horizon=H, sample_time=DT, Q=np.diag([10.0, 10.0, 10.0, 1.0]),
+        R=np.diag([0.01, 0.01]), Qf=np.diag([10.0, 10.0, 10.0, 1.0]), Rd=np.diag([0.01, 0.01]),
+        vel_min=-1.5, vel_max=1.5, acc_min=-3.0, acc_max=3.0, model_type=model_type,
+        compile_model=False, jit_compilation=False, max_iterations=300)
+    adapter = DoMpcSolverAdapter(ctrl, vel_bound=(-1.5, 1.5), acc_bound=(-3.0, 3.0))
+    adapter.initialize(_drop_problem()[0])
+    speeds, _ = _drive_after_a_drop(adapter)
+    _assert_speed_follows_the_drop(speeds)
 
 
 def test_dompc_bounds_reach_the_built_nlp():

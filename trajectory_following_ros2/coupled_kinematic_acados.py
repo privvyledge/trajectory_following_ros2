@@ -23,7 +23,8 @@ from rclpy.executors import ExternalShutdownException
 from ament_index_python.packages import get_package_share_directory
 
 from trajectory_following_ros2.base_tracker import BaseTrajectoryTracker, _make_executor
-from trajectory_following_ros2.backends.base_solver import BaseSolver, SolverResult
+from trajectory_following_ros2.backends.base_solver import (
+    BaseSolver, SolverResult, speed_box_envelope)
 from trajectory_following_ros2.acados.acados_settings import acados_settings
 from trajectory_following_ros2.utils.mpc_weight_utils import weight_matrix, weight_param_vector
 
@@ -81,6 +82,7 @@ class AcadosSolverAdapter(BaseSolver):
                  Qe: Optional[np.ndarray] = None,
                  Rd: Optional[np.ndarray] = None,
                  dt: float = 0.05,
+                 ocp_dt: Optional[float] = None,
                  u_min: Optional[np.ndarray] = None,
                  u_max: Optional[np.ndarray] = None,
                  vel_bound: Optional[tuple] = None,
@@ -106,6 +108,9 @@ class AcadosSolverAdapter(BaseSolver):
         # rate_max is [max_jerk (m/s^3), max_steer_rate (rad/s)]; see
         # _apply_input_rate_bound.
         self._dt = float(dt)
+        # The OCP grid step (prediction_time / N), which need not equal the control
+        # period ``dt``; the speed envelope is built on this grid.
+        self._ocp_dt = float(dt if ocp_dt is None else ocp_dt)
         self._u_min = (np.asarray(u_min, dtype=float) if u_min is not None
                        else np.array([-np.inf, -np.inf]))
         self._u_max = (np.asarray(u_max, dtype=float) if u_max is not None
@@ -186,24 +191,31 @@ class AcadosSolverAdapter(BaseSolver):
         self._vel_box_applied = None
 
     def _apply_speed_box(self, v0: float) -> None:
-        """Write the stage 1..N-1 speed box, widened just enough to contain ``v0``.
+        """Write the stage 1..N-1 speed box as a braking envelope from ``v0``.
 
-        Stage 0 is the x0 equality and the terminal stage has no state box. A box the
-        measured speed is outside of can be unreachable in one step (a live max_speed
-        drop from 1.4 to 1.0 m/s at -3 m/s^2 and 0.05 s gave status 4), while holding
-        ``v0`` always satisfies the widened box. The reference speed is capped at the
-        new limit, so the cost still brings the speed down, and the published command
-        is clipped to the true limit regardless.
+        Stage 0 is the x0 equality and the terminal stage has no state box. When the
+        measured speed is outside the box (a live ``max_speed`` drop), the per-stage
+        bounds come from ``speed_box_envelope``: reachable at every stage, and tight
+        enough that the plan must actually slow down (see that function for the
+        measurements behind both halves).
         """
         if self._vel_bound is None:
             return
-        lo, hi = self._vel_bound
-        box = (min(lo, float(v0)), max(hi, float(v0)))
+        # An infinite input box here means "not given", not "unbounded": the generated
+        # OCP still has its own, so fall back to containing v0 at every stage. Stage 0
+        # can brake only as far as this tick's slew box allows (_apply_input_rate_bound
+        # runs first).
+        acc = tuple(a if np.isfinite(a) else 0.0 for a in (self._u_min[0], self._u_max[0]))
+        stage0 = tuple(float(np.clip(a, *acc)) for a in
+                       (self._stage0_lbu[0], self._stage0_ubu[0]))
+        lb, ub = speed_box_envelope(v0, self._vel_bound, acc, self._ocp_dt, self._horizon,
+                                    stage0_acc_bound=stage0)
+        box = (tuple(lb[1:]), tuple(ub[1:]))
         if box == self._vel_box_applied:
             return
         for k in range(1, self._horizon):
-            self._controller.constraints_set(k, 'lbx', np.array([box[0]]))
-            self._controller.constraints_set(k, 'ubx', np.array([box[1]]))
+            self._controller.constraints_set(k, 'lbx', np.array([lb[k]]))
+            self._controller.constraints_set(k, 'ubx', np.array([ub[k]]))
         self._vel_box_applied = box
 
     def _obs_params(self, k: int) -> list:
@@ -451,10 +463,10 @@ class AcadosSolverAdapter(BaseSolver):
               u_prev: np.ndarray) -> SolverResult:
         # x0: (4,); xref: (4, N+1); u_prev: (2,)
         self._sync_bounds()
+        self._apply_input_rate_bound(u_prev)
         self._apply_speed_box(x0[2])
         self._controller.constraints_set(0, 'lbx', x0)
         self._controller.constraints_set(0, 'ubx', x0)
-        self._apply_input_rate_bound(u_prev)
 
         weight_params = list(self._weight_params) if self._has_weight_params else []
 
@@ -845,6 +857,7 @@ class KinematicCoupledAcados(BaseTrajectoryTracker):
             has_weight_params=has_weight_params,
             Q=self.Q, R=self.R, Qe=self.Qf, Rd=self.Rd,
             dt=self.sample_time,
+            ocp_dt=self.prediction_time / self.horizon,
             u_min=np.array([self.MAX_DECEL, self.MIN_STEER_ANGLE]),
             u_max=np.array([self.MAX_ACCEL, self.MAX_STEER_ANGLE]),
             vel_bound=(self.MIN_SPEED, self.MAX_SPEED),
