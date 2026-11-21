@@ -26,8 +26,9 @@ class _FakeController:
         pass
 
     def solve(self):
-        z = np.zeros((4, N + 1))
-        u = np.zeros((2, N))
+        # Distinct entries (10 * row + stage) so a shift along the wrong axis shows.
+        z = 10.0 * np.arange(4)[:, None] + np.arange(N + 1)[None, :]
+        u = 10.0 * np.arange(2)[:, None] + np.arange(N)[None, :]
         rate = np.array([D_ACC, D_DELTA])
         if self._opti:
             z, u, rate = z.T, u.T, rate.T
@@ -61,3 +62,17 @@ def test_missing_u_rate_leaves_rates_unset():
     result = adapter.solve(np.zeros(4), np.zeros((4, N + 1)), np.zeros(2))
     assert result.jerk_cmd is None
     assert result.steering_rate_cmd is None
+
+
+@pytest.mark.parametrize('opti', [False, True])
+def test_warm_start_shifts_one_stage_along_time(opti):
+    adapter = CasAdiSolverAdapter(_FakeController(opti), use_opti=opti,
+                                  solver='ipopt')
+    adapter.solve(np.zeros(4), np.zeros((4, N + 1)), np.zeros(2))
+    z_ws, u_ws = adapter._warmstart['z_ws'], adapter._warmstart['u_ws']
+    if opti:
+        z_ws, u_ws = z_ws.T, u_ws.T  # compare in (state, stage) layout
+    stages_z = np.minimum(np.arange(N + 1) + 1, N)
+    stages_u = np.minimum(np.arange(N) + 1, N - 1)
+    np.testing.assert_array_equal(z_ws, 10.0 * np.arange(4)[:, None] + stages_z[None, :])
+    np.testing.assert_array_equal(u_ws, 10.0 * np.arange(2)[:, None] + stages_u[None, :])

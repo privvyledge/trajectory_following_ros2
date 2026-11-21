@@ -198,13 +198,15 @@ class CasAdiSolverAdapter(BaseSolver):
         if return_status not in _DEGENERATE:
             # Receding-horizon shift: the warm-start for step k+1 should begin
             # at the state the solver predicted for k+1, not the current k.
-            # Shift left by one column and hold the terminal state/input.
-            z_ws = sol['z_mpc']   # (nx, N+1)
-            u_ws = sol['u_mpc']   # (nu, N)
-            self._warmstart['z_ws'] = np.concatenate(
-                [z_ws[:, 1:], z_ws[:, -1:]], axis=1)
-            self._warmstart['u_ws'] = np.concatenate(
-                [u_ws[:, 1:], u_ws[:, -1:]], axis=1)
+            # Shift one stage along the time axis and hold the terminal state/input.
+            # Time is the column axis of the function NLP ((nx, N+1), (nu, N)) but
+            # the row axis of Opti ((N+1, nx), (N, nu)).
+            t_axis = 0 if self._use_opti else 1
+            for key, sol_key in (('z_ws', 'z_mpc'), ('u_ws', 'u_mpc')):
+                seq = np.asarray(sol[sol_key])
+                self._warmstart[key] = np.concatenate(
+                    [np.take(seq, range(1, seq.shape[t_axis]), axis=t_axis),
+                     np.take(seq, [-1], axis=t_axis)], axis=t_axis)
             # Dual variables cut IPOPT from ~30 cold iterations to 5-15.
             # For sqpmethod they hurt convergence so we skip them there.
             _use_duals = self._solver_name == 'ipopt'
