@@ -141,6 +141,7 @@ class BaseSimulator(Node, ABC):
         self.acc_cmd = 0.0
         self.delta_cmd = 0.0
         self.velocity_cmd = 0.0
+        self._track_speed_cmd = False  # last command carried a speed but no acceleration
         self.zk = np.zeros((self.NX, 1))  # column [x, y, v, psi]
         self.zk[0, 0] = self.x
         self.zk[1, 0] = self.y
@@ -189,10 +190,11 @@ class BaseSimulator(Node, ABC):
         self.u_prev[:, :] = self.uk
         self.delta_cmd = data.drive.steering_angle
         self.velocity_cmd = data.drive.speed
-        if data.drive.acceleration != 0.0:
-            self.acc_cmd = data.drive.acceleration
-        else:
+        self._track_speed_cmd = data.drive.acceleration == 0.0
+        if self._track_speed_cmd:
             self.acc_cmd = (self.velocity_cmd - self.speed) / self.sample_time
+        else:
+            self.acc_cmd = data.drive.acceleration
         self.uk[0, 0] = self.acc_cmd
         self.uk[1, 0] = self.delta_cmd
         self._new_command = True
@@ -225,6 +227,12 @@ class BaseSimulator(Node, ABC):
         # Zero-order hold: reuses last uk if no new command arrived.
         uk = self.uk.copy()
 
+        # A speed-only command holds the speed, not the acceleration it first needed.
+        # Holding that acceleration for n steps takes a stop from v to (1 - n) * v, so a
+        # late controller would reverse or speed the vehicle up instead of stopping it.
+        if self._track_speed_cmd:
+            uk[0, 0] = (self.velocity_cmd - self.speed) / self.sample_time
+
         # Steering slew limit, applied before the actuation lag.
         uk[1, 0] = self._slew_steering(uk[1, 0])
 
@@ -244,7 +252,7 @@ class BaseSimulator(Node, ABC):
 
         # Guard 1 — clamp the effective acceleration to a physical bound before
         # integrating. A real plant cannot exceed this, and it neutralises the
-        # acc_cmd = (velocity_cmd - speed)/sample_time branch in ackermann_cmd_callback,
+        # (velocity_cmd - speed)/sample_time acceleration of a speed-only command,
         # which manufactures ~1e4 m/s^2 (gain 1/dt) whenever velocity_cmd and speed
         # diverge — the source of the +/-750 m/s runaway.
         _MAX_ABS_ACCEL = 50.0   # m/s^2 — beyond any kinematic test plant, catches blow-ups

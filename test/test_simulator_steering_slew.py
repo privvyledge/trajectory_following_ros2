@@ -1,6 +1,6 @@
-"""Simulator actuation: the steering slew limit and the first-order lag.
+"""Simulator actuation: the steering slew limit, the first-order lag and held commands.
 
-The slew limit is measured from the applied steering, not the last command. Both are
+The slew limit is measured from the applied steering, not the last command. All are
 exercised through stand-ins carrying only the attributes they read, without ROS.
 """
 import math
@@ -61,6 +61,7 @@ def test_simulator_lag_matches_the_continuous_response(tau):
     sim.step_on_command = False
     sim.sample_time, sim._tau_steer, sim._tau_accel = 0.05, tau, tau
     sim._delta_actual = sim._accel_actual = 0.0
+    sim._track_speed_cmd = False
     sim.uk = np.array([[2.0], [0.3]])
     sim.zk = np.zeros((4, 1))
     sim.WHEELBASE = 0.256
@@ -71,3 +72,47 @@ def test_simulator_lag_matches_the_continuous_response(tau):
         expected = 1.0 - math.exp(-k * 0.05 / tau)
         assert sim._delta_actual == pytest.approx(0.3 * expected)
         assert sim._accel_actual == pytest.approx(2.0 * expected)
+
+
+def _drive_speed_command(sim_steps_per_command, v0, v_cmd, tau=0.0, accel=0.0, commands=12):
+    """Speeds after each simulator step when every command is held for several steps."""
+    sim = mock.MagicMock()
+    sim.step_on_command = False
+    sim.sample_time, sim._tau_steer, sim._tau_accel = DT, 0.0, tau
+    sim._accel_actual = sim._delta_actual = 0.0
+    sim.uk, sim.u_prev = np.zeros((2, 1)), np.zeros((2, 1))
+    sim.zk = np.array([[0.0], [0.0], [v0], [0.0]])
+    sim.speed, sim.WHEELBASE = v0, 0.256
+    sim._slew_steering = lambda delta: delta
+    sim._step = lambda x, u: x + np.array([0.0, 0.0, u[0] * DT, 0.0])
+    msg = mock.MagicMock()
+    msg.drive.speed, msg.drive.acceleration, msg.drive.steering_angle = v_cmd, accel, 0.0
+    speeds = []
+    for _ in range(commands):
+        BaseSimulator.ackermann_cmd_callback(sim, msg)
+        for _ in range(sim_steps_per_command):
+            BaseSimulator.update_timer_callback(sim)
+            speeds.append(sim.speed)
+    return np.array(speeds)
+
+
+@pytest.mark.parametrize('steps', [1, 2, 3, 4])
+@pytest.mark.parametrize('v0, v_cmd', [(0.66, 0.0), (-0.66, 0.0), (0.0, 1.0)])
+def test_speed_command_held_over_several_steps_does_not_overshoot(steps, v0, v_cmd):
+    """Late commands must not turn a stop into a reversal or a runaway."""
+    speeds = _drive_speed_command(steps, v0, v_cmd)
+    assert speeds == pytest.approx(v_cmd, abs=1e-9)
+
+
+@pytest.mark.parametrize('steps', [1, 3])
+@pytest.mark.parametrize('tau', [0.05, 0.2])
+def test_speed_command_settles_with_acceleration_lag(steps, tau):
+    speeds = _drive_speed_command(steps, 0.66, 0.0, tau=tau, commands=60)
+    assert np.abs(speeds).max() <= 0.66
+    assert speeds[-1] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_acceleration_command_is_held_between_commands():
+    """A nonzero acceleration is applied as sent; only speed-only commands track speed."""
+    speeds = _drive_speed_command(3, 0.0, 0.1, accel=1.0, commands=2)
+    assert speeds == pytest.approx(DT * np.arange(1, 7))
