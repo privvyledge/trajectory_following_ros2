@@ -162,6 +162,16 @@ class WaypointLoaderNode(Node):
     def get_waypoints_from_csv(self, path_to_csv):
         return pd.read_csv(path_to_csv, skipinitialspace=True, encoding='utf-8-sig')
 
+    def _remove_repeated_waypoints(self):
+        """Drop rows that repeat the position of the row before them.
+
+        Only consecutive repeats are redundant (a parked vehicle). A position visited
+        again later is real route: the closing point of a loop, or a reverse leg that
+        retraces its way in.
+        """
+        step = self.csv_data[["x", "y"]].diff()
+        self.csv_data = self.csv_data[~((step["x"] == 0.0) & (step["y"] == 0.0))]
+
     def _resample_waypoints(self, spacing):
         """Resample the loaded route at uniform arc length, in place.
 
@@ -273,7 +283,7 @@ class WaypointLoaderNode(Node):
             return
 
         if self.remove_duplicates:
-            self.csv_data = self.csv_data.drop_duplicates(subset=["x", "y"], keep='first')
+            self._remove_repeated_waypoints()
 
         if self.resample_spacing > 0.0:
             self._resample_waypoints(self.resample_spacing)
@@ -446,8 +456,10 @@ class WaypointLoaderNode(Node):
 
     def publisher_callback(self):
         """Publish all waypoint messages. Transient-local QoS handles late subscribers."""
-        self.path_pub.publish(self.path_msg)
+        # Speeds first: a controller that takes the path must not start it on the
+        # previous route's speeds.
         self.speed_pub.publish(self.speed_msg)
+        self.path_pub.publish(self.path_msg)
         self.marker_pub.publish(self.marker_array_msg)
 
     def parse_path(self, index):

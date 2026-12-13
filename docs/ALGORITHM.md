@@ -198,15 +198,19 @@ Part I — ingestion (asynchronous callback)
  3  ▷ Validation — reject at ingestion, never downstream
     if M < 2                        then  warn; return    ▹ curvature undefined
     if ¬finite(P_new)               then  warn; return    ▹ retain previous path
-    if P_new = P (elementwise)      then  return          ▹ latched re-delivery
+    if P_new = P (elementwise)      then  return          ▹ latched re-delivery; a finished,
+                                                           ▹ latched P with a newer stamp reruns
  4  ▷ Replan handling
     if a path was already active then
         traj_init ← false;  goal_latched ← false;  n_fail ← 0;  ResetLapProgress()
         if speeds were synthesised then  discard them     ▹ length may have changed
  5  P ← P_new;  invalidate KD-tree
  6  s ← CumulativeDistance(P);   κ ← Curvature(s, ψ)      ▹ arc-length-based, then smoothed
+    pair P with speeds received since the last pairing, if any and |speeds| = M
 
-Part II — timing initialisation (first control tick with both path and speeds)
+Part II — timing initialisation (first control tick with both path and speeds; after a
+          latched path swap the tick holds zero up to 0.5 s for its speeds, and speeds
+          arriving later still are applied on arrival)
  7  if |speeds| ≠ M then  speeds ← const(max(|v_des|, 0.1))   ▹ guards a stale speed array
  8  (τ, Δτ) ← RelativeTime(P, speeds);  write dt, total_time_elapsed, speed columns into P
  9  ApplySpeedPolicy();  traj_init ← true

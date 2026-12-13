@@ -80,6 +80,9 @@ class AckermannPurePursuit(BaseTrajectoryTracker):
             return
 
         # Lazy trajectory initialization
+        if self._hold_for_speeds():
+            self._publish_zero_command()
+            return
         if self.path_received and self.desired_speed_received and not self.trajectory_initialized:
             self._init_trajectory()
 
@@ -126,8 +129,7 @@ class AckermannPurePursuit(BaseTrajectoryTracker):
         yaw_diff = trajectory_utils.normalize_angle(
             self.yaw - ref_traj['yaw_ref'][0], minus_pi_to_pi=True,
             pi_is_negative=True, degrees=False)
-        self.cumulative_distance += trajectory_utils.calculate_current_arc_length(
-            self.speed, yaw_diff, self.sample_time)
+        self._add_route_progress(self.speed, yaw_diff, ref_traj['vel_ref'][0])
 
         self.goal = self.path[self.current_idx, :]
 

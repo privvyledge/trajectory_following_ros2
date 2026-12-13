@@ -44,6 +44,9 @@ except ImportError:
     OBSTACLES_AVAILABLE = False
 
 _STALE_ODOM_THRESHOLD_S = 0.5  # seconds before odom is considered stale
+# Path and speeds are separate topics with no shared id. After a path is swapped, its
+# speed message may trail it by up to this long (s) and still be paired with it.
+_SPEED_PAIRING_WINDOW_S = 0.5
 # Seconds without an ObjectArray before the obstacle feed is reported as silent. Well
 # above any plausible publish period (a 1 Hz feed is already slow for avoidance) so a
 # normal feed never trips it.
@@ -1143,6 +1146,13 @@ class BaseTrajectoryTracker(Node, ABC):
         )
 
         self.mutex = threading.Lock()
+        # Held for a whole control tick and while a new path or speed profile is
+        # swapped in, so a tick never runs on a half-replaced route.
+        self._route_lock = threading.RLock()
+        self._path_stamp_ns = 0
+        self._path_accepted_at = -math.inf  # time.monotonic() of the last path swap
+        self._pending_speeds: Optional[np.ndarray] = None  # received, not yet paired
+        self._speeds_paired = False  # self.speeds is the profile sent for self.path
         self._u_prev_from_echo = False
         self._warned_twist_frame = False
         self._warned_pose_frame = False
@@ -1269,7 +1279,7 @@ class BaseTrajectoryTracker(Node, ABC):
                 'num_obstacles > 0 but derived_object_msgs not available.')
 
         self.mpc_timer = self.create_timer(
-            self.sample_time, self._control_timer_callback,
+            self.sample_time, self._control_tick,
             callback_group=self.mpc_group)
         if self.debug_frequency > 0:
             self.debug_timer = self.create_timer(
@@ -1349,10 +1359,23 @@ class BaseTrajectoryTracker(Node, ABC):
                 'ignoring and retaining the previous path.')
             return
 
+        with self._route_lock:
+            self._accept_path(new_path, new_yaw, Time.from_msg(data.header.stamp).nanoseconds)
+
+    def _accept_path(self, new_path: np.ndarray, new_yaw: np.ndarray, stamp_ns: int):
+        """Swap in a validated path. The caller holds ``_route_lock``."""
         # Ignore identical re-delivery of the same path: transient-local/latched
         # redelivery, or a planner republishing an unchanged plan. Nothing to rebuild.
+        # The exception is a finished run whose latched path is published again with a
+        # newer stamp: that is a request to drive it again. Redelivery keeps the old
+        # stamp, and a volatile source (a live planner) repeats itself on a timer, so
+        # neither may restart a vehicle that is parked at the goal.
         if self.path_received and np.array_equal(new_path, self.path):
-            return
+            if not (self.final_goal_reached and self.path_qos != 'volatile'
+                    and stamp_ns > self._path_stamp_ns):
+                return
+            self.get_logger().info('Finished path published again; restarting it.')
+        self._path_stamp_ns = stamp_ns
 
         # A different path arriving after one is already active is a replan
         # (e.g. Nav2 publishing a fresh /plan). The trajectory's speed/dt columns,
@@ -1365,7 +1388,9 @@ class BaseTrajectoryTracker(Node, ABC):
             self.trajectory_initialized = False
             # Clear the goal latch so a fresh plan resumes tracking even if the
             # previous one had already finished (final_goal_reached) or stacked up
-            # solver failures.
+            # solver failures. Laps counted for a finished run do not carry over.
+            if self.final_goal_reached:
+                self._loop_count = 0
             self.final_goal_reached = False
             self._consecutive_failures = 0
             self._reset_lap_progress()
@@ -1399,9 +1424,51 @@ class BaseTrajectoryTracker(Node, ABC):
         # reset kdtree so it is rebuilt against the new path
         self.trajectory.waypoint_kdtree = None
 
+        # Speeds that arrived ahead of this path belong to it; otherwise they are
+        # still on their way and the control tick waits for them.
+        self._path_accepted_at = time.monotonic()
+        self._speeds_paired = False
+        self._pair_pending_speeds()
+
     def desired_speed_callback(self, data: Float32MultiArray):
-        self.speeds = np.array(list(data.data))
-        self.desired_speed_received = True
+        """Store a speed profile and pair it with the path it was sent for.
+
+        A path whose speeds have already been paired keeps them: a message arriving
+        well after that is taken as the profile of the next path, not of this one.
+        """
+        with self._route_lock:
+            self._pending_speeds = np.array(list(data.data), dtype=float)
+            self.desired_speed_received = True
+            if self.path_received and (
+                    not self._speeds_paired or self._in_speed_pairing_window()):
+                if self._pair_pending_speeds():
+                    # Rebuild the timing/speed columns on the next tick. Progress along
+                    # the path is kept.
+                    self.trajectory_initialized = False
+
+    def _in_speed_pairing_window(self) -> bool:
+        return time.monotonic() - self._path_accepted_at <= _SPEED_PAIRING_WINDOW_S
+
+    def _pair_pending_speeds(self) -> bool:
+        """Adopt the pending speeds if they fit the current path."""
+        if self._pending_speeds is None or len(self._pending_speeds) != len(self.path):
+            return False
+        self.speeds = self._pending_speeds
+        self._pending_speeds = None
+        self._speeds_paired = True
+        return True
+
+    def _hold_for_speeds(self) -> bool:
+        """Whether to hold zero because the current path's speeds are still in flight.
+
+        Starting without them would drive the previous path's profile, or a
+        forward-only one, over a path that may contain a reverse leg. Bounded, so a
+        source that sends no new speeds still runs, and skipped for a live planner,
+        which replans while moving and sends none.
+        """
+        return (self.path_received and not self.trajectory_initialized
+                and self.desired_speed_received and not self._speeds_paired
+                and self.path_qos != 'volatile' and self._in_speed_pairing_window())
 
     def odom_callback(self, data: Odometry):
         self.state_frame_id = data.header.frame_id
@@ -2402,6 +2469,11 @@ class BaseTrajectoryTracker(Node, ABC):
     # Main control loop
     # ------------------------------------------------------------------
 
+    def _control_tick(self):
+        """Run one control tick with the route (path and speeds) held fixed."""
+        with self._route_lock:
+            self._control_timer_callback()
+
     def _control_timer_callback(self):
         """MPC control loop — called at control_rate Hz.
         Non-MPC subclasses (e.g. Pure Pursuit) should override this entirely."""
@@ -2452,6 +2524,9 @@ class BaseTrajectoryTracker(Node, ABC):
         # 3. Lazy trajectory initialization
         # Speed topic is optional: if desired_speed is set directly (e.g. Nav2 mode),
         # proceed without waiting for the speed subscription.
+        if self._hold_for_speeds():
+            self._publish_zero_command()
+            return
         _speeds_ready = self.desired_speed_received or abs(self.desired_speed) > 0.0
         if self.path_received and _speeds_ready and not self.trajectory_initialized:
             self._init_trajectory()
@@ -2537,8 +2612,7 @@ class BaseTrajectoryTracker(Node, ABC):
         # 8. Update cumulative distance
         yaw_diff = trajectory_utils.normalize_angle(
             psi - self.xref[0, 3], minus_pi_to_pi=True, pi_is_negative=True, degrees=False)
-        self.cumulative_distance += trajectory_utils.calculate_current_arc_length(
-            vel, yaw_diff, self.sample_time)
+        self._add_route_progress(vel, yaw_diff, self.xref[0, 2])
 
         # 9. Build state vector
         x0 = np.array([x, y, vel, psi])
@@ -2859,6 +2933,16 @@ class BaseTrajectoryTracker(Node, ABC):
         self.trajectory.arclength_index_advance = self.arclength_index_advance
         self.trajectory.projection_window = self.projection_window
 
+    def _add_route_progress(self, vel: float, yaw_diff: float, vel_ref: float) -> None:
+        """Accumulate distance travelled in the route's own direction of travel.
+
+        Driving a reverse leg is progress too. Summing the signed speed instead lets a
+        reverse leg cancel the forward one, and a route that backs out the way it came
+        in then never passes the grace distance that goal completion requires.
+        """
+        step = trajectory_utils.calculate_current_arc_length(vel, yaw_diff, self.sample_time)
+        self.cumulative_distance += -step if vel_ref < 0.0 else step
+
     def _reset_lap_progress(self):
         """Reset trajectory progress to the start of the path.
 
@@ -2900,6 +2984,11 @@ class BaseTrajectoryTracker(Node, ABC):
 
     def _init_trajectory(self):
         tc = self.trajectory.trajectory_key_to_column
+        if (self.desired_speed_received and not self._speeds_paired
+                and self.speeds is not None and len(self.speeds) == len(self.path)):
+            self.get_logger().warn(
+                'No speed profile arrived for the current path; reusing the previous '
+                "path's speeds, directions included.")
         if self.speeds is None or len(self.speeds) != len(self.path):
             # No speed topic received, or the speeds are stale from a previous path of a
             # different length (e.g. a replan on the latched /trajectory/path topic whose
@@ -3301,11 +3390,22 @@ class BaseTrajectoryTracker(Node, ABC):
             elif param.name == 'global_frame':
                 self.global_frame = param.value
             elif param.name == 'distance_tolerance':
-                self.distance_tolerance = param.value
+                # Also the reference anchor distance, which the Trajectory holds.
+                if not (math.isfinite(param.value) and param.value > 0.0):
+                    success = False
+                    self.get_logger().error('distance_tolerance must be finite and > 0.')
+                else:
+                    self.distance_tolerance = param.value
+                    self.trajectory.GOAL_DIS = param.value
             elif param.name == 'goal_tolerance':
                 self.goal_tolerance = param.value
             elif param.name == 'speed_tolerance':
-                self.speed_tolerance = param.value
+                if not (math.isfinite(param.value) and param.value >= 0.0):
+                    success = False
+                    self.get_logger().error('speed_tolerance must be finite and >= 0.')
+                else:
+                    self.speed_tolerance = param.value
+                    self.trajectory.STOP_SPEED = param.value
             elif param.name == 'wheelbase':
                 self.WHEELBASE = param.value
             elif param.name == 'max_speed':
