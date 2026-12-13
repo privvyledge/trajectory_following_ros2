@@ -228,15 +228,16 @@ class BaseSimulator(Node, ABC):
         # Steering slew limit, applied before the actuation lag.
         uk[1, 0] = self._slew_steering(uk[1, 0])
 
-        # First-order actuation lag
+        # First-order actuation lag, stepped exactly for the held command. An Euler step
+        # (gain dt/tau) has no lag at tau == dt and diverges below dt/2.
         if self._tau_steer > 0.0:
-            self._delta_actual += (self.sample_time / self._tau_steer) * (
+            self._delta_actual += -math.expm1(-self.sample_time / self._tau_steer) * (
                 uk[1, 0] - self._delta_actual)
         else:
             self._delta_actual = uk[1, 0]
 
         if self._tau_accel > 0.0:
-            self._accel_actual += (self.sample_time / self._tau_accel) * (
+            self._accel_actual += -math.expm1(-self.sample_time / self._tau_accel) * (
                 uk[0, 0] - self._accel_actual)
         else:
             self._accel_actual = uk[0, 0]

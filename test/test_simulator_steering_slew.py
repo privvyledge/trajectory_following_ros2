@@ -1,8 +1,12 @@
-"""Simulator steering slew limit: measured from the applied steering, not the last command.
+"""Simulator actuation: the steering slew limit and the first-order lag.
 
-Exercises ``BaseSimulator._slew_steering`` through a stand-in carrying only the
-attributes it reads, so the limit is testable without ROS.
+The slew limit is measured from the applied steering, not the last command. Both are
+exercised through stand-ins carrying only the attributes they read, without ROS.
 """
+import math
+from unittest import mock
+
+import numpy as np
 import pytest
 
 from trajectory_following_ros2.simulator.base_simulator import BaseSimulator
@@ -48,3 +52,22 @@ def test_command_within_one_step_is_reached_exactly():
     s = _Stub()
     assert s.slew(0.1) == 0.1
     assert s.slew(0.1) == 0.1
+
+
+@pytest.mark.parametrize('tau', [0.01, 0.05, 0.2])
+def test_simulator_lag_matches_the_continuous_response(tau):
+    """A held step must follow 1 - exp(-t/tau) at every sample, for any tau."""
+    sim = mock.MagicMock()
+    sim.step_on_command = False
+    sim.sample_time, sim._tau_steer, sim._tau_accel = 0.05, tau, tau
+    sim._delta_actual = sim._accel_actual = 0.0
+    sim.uk = np.array([[2.0], [0.3]])
+    sim.zk = np.zeros((4, 1))
+    sim.WHEELBASE = 0.256
+    sim._slew_steering = lambda delta: delta
+    sim._step = lambda x, u: np.zeros(4)
+    for k in range(1, 6):
+        BaseSimulator.update_timer_callback(sim)
+        expected = 1.0 - math.exp(-k * 0.05 / tau)
+        assert sim._delta_actual == pytest.approx(0.3 * expected)
+        assert sim._accel_actual == pytest.approx(2.0 * expected)
