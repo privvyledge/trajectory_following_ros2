@@ -66,6 +66,9 @@ def generate_launch_description():
     load_waypoints = LaunchConfiguration('load_waypoints')
     waypoints_csv = LaunchConfiguration('waypoints_csv')
     resample_spacing = LaunchConfiguration('resample_spacing')
+    smooth_path = LaunchConfiguration('smooth_path')
+    smooth_yaw = LaunchConfiguration('smooth_yaw')
+    smooth_speed = LaunchConfiguration('smooth_speed')
 
     # Constraints
     saturate_input = LaunchConfiguration('saturate_input')
@@ -104,6 +107,9 @@ def generate_launch_description():
 
     # # Trajectory/goal parameters
     distance_tolerance = LaunchConfiguration('distance_tolerance')
+    goal_tolerance = LaunchConfiguration('goal_tolerance')
+    delay_compensation_enabled = LaunchConfiguration('delay_compensation_enabled')
+    estimated_delay = LaunchConfiguration('estimated_delay')
     speed_tolerance = LaunchConfiguration('speed_tolerance')
     arclength_index_advance = LaunchConfiguration('arclength_index_advance')
     projection_window = LaunchConfiguration('projection_window')
@@ -368,6 +374,40 @@ def generate_launch_description():
                         'unchanged. Smoothing alone does NOT even out spacing, and a gap '
                         'wider than the reference projection can step over stalls the '
                         'reference index.'
+    )
+
+    smooth_path_la = DeclareLaunchArgument(
+            'smooth_path',
+            default_value='true',
+            description='waypoint_loader: spline-smooth x/y. Meant for recorded '
+                        'routes; set false for a short generated path, which it '
+                        'bends by centimetres.'
+    )
+    smooth_yaw_la = DeclareLaunchArgument(
+            'smooth_yaw',
+            default_value='true',
+            description='waypoint_loader: smooth the heading column.'
+    )
+    smooth_speed_la = DeclareLaunchArgument(
+            'smooth_speed',
+            default_value='true',
+            description='waypoint_loader: rate-limit the speed column.'
+    )
+    goal_tolerance_la = DeclareLaunchArgument(
+            'goal_tolerance',
+            default_value='0.0',
+            description='Radius (m) that counts as "at the goal". 0.0 reuses '
+                        'distance_tolerance, which is also the reference anchor distance.'
+    )
+    delay_compensation_enabled_la = DeclareLaunchArgument(
+            'delay_compensation_enabled',
+            default_value='false',
+            description='Propagate x0 over estimated_delay before each solve.'
+    )
+    estimated_delay_la = DeclareLaunchArgument(
+            'estimated_delay',
+            default_value='0.0',
+            description='Delay (s) propagated forward when delay_compensation_enabled is true.'
     )
 
     saturate_input_la = DeclareLaunchArgument(
@@ -681,6 +721,7 @@ def generate_launch_description():
              obstacle_source_qos_la, obstacle_gate_radius_la,
              discrete_model_type_la, discrete_integration_method_la,
              load_waypoints_la, waypoints_csv_la, resample_spacing_la,
+             smooth_path_la, smooth_yaw_la, smooth_speed_la,
              saturate_input_la, allow_reversing_la, max_speed_la, min_speed_la, max_accel_la, max_decel_la,
              max_steer_la, min_steer_la, max_steer_rate_la, desired_speed_la,
              mpc_toolbox_la, control_type_la, horizon_la, sample_time_la, prediction_time_la,
@@ -690,7 +731,8 @@ def generate_launch_description():
              max_iterations_la, termination_condition_la,
              stage_cost_type_la, terminal_cost_type_la,
              generate_mpc_model_la, build_with_cython_la, code_gen_directory_la,
-             distance_tolerance_la, speed_tolerance_la,
+             distance_tolerance_la, goal_tolerance_la, speed_tolerance_la,
+             delay_compensation_enabled_la, estimated_delay_la,
              arclength_index_advance_la, projection_window_la, solver_log_file_la,
              declare_log_level_cmd,
              odom_topic_la, ackermann_cmd_topic_la, twist_topic_la, acceleration_topic_la, path_topic_la,
@@ -948,7 +990,16 @@ def generate_launch_description():
                 SetParameter(name='stage_cost_type', value=stage_cost_type, condition=IfCondition(load_params_from_args)),
                 SetParameter(name='terminal_cost_type', value=terminal_cost_type, condition=IfCondition(load_params_from_args)),
                 SetParameter(name='distance_tolerance', value=distance_tolerance, condition=IfCondition(load_params_from_args)),
+                SetParameter(name='goal_tolerance',
+                             value=ParameterValue(goal_tolerance, value_type=float),
+                             condition=IfCondition(load_params_from_args)),
                 SetParameter(name='speed_tolerance', value=speed_tolerance, condition=IfCondition(load_params_from_args)),
+                SetParameter(name='delay_compensation_enabled',
+                             value=ParameterValue(delay_compensation_enabled, value_type=bool),
+                             condition=IfCondition(load_params_from_args)),
+                SetParameter(name='estimated_delay',
+                             value=ParameterValue(estimated_delay, value_type=float),
+                             condition=IfCondition(load_params_from_args)),
                 SetParameter(name='arclength_index_advance', value=arclength_index_advance, condition=IfCondition(load_params_from_args)),
                 SetParameter(name='projection_window', value=projection_window, condition=IfCondition(load_params_from_args)),
                 # Skipped entirely when empty rather than passed as an empty string: rcl
@@ -970,7 +1021,6 @@ def generate_launch_description():
                 SetParameter(name='debug_frequency', value=debug_frequency, condition=IfCondition(load_params_from_args)),
 
                 # PurePursuit parameters
-                SetParameter(name='goal_tolerance', value=distance_tolerance, condition=IfCondition(load_params_from_args)),
                 SetParameter(name='lookahead_distance', value=9.0, condition=IfCondition(load_params_from_args)),
                 SetParameter(name='min_lookahead', value=4.35, condition=IfCondition(load_params_from_args)),
                 SetParameter(name='max_lookahead', value=15.0, condition=IfCondition(load_params_from_args)),
@@ -1007,6 +1057,16 @@ def generate_launch_description():
                 # Only waypoint_loader declares this one too.
                 SetParameter(name='resample_spacing',
                              value=ParameterValue(resample_spacing, value_type=float),
+                             condition=IfCondition(load_params_from_args)),
+                # waypoint_loader only, like the two above.
+                SetParameter(name='smooth_path',
+                             value=ParameterValue(smooth_path, value_type=bool),
+                             condition=IfCondition(load_params_from_args)),
+                SetParameter(name='smooth_yaw',
+                             value=ParameterValue(smooth_yaw, value_type=bool),
+                             condition=IfCondition(load_params_from_args)),
+                SetParameter(name='smooth_speed',
+                             value=ParameterValue(smooth_speed, value_type=bool),
                              condition=IfCondition(load_params_from_args)),
 
                 # # Remap common topics

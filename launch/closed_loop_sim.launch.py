@@ -401,6 +401,17 @@ def generate_launch_description():
                         'spacing (m) before smoothing; 0.0 = publish the recorded '
                         'sampling unchanged. Smoothing alone does NOT even out spacing.'),
         DeclareLaunchArgument(
+            'smooth_path', default_value='true',
+            description='waypoint_loader: spline-smooth x/y. Meant for recorded routes; '
+                        'set false for a short generated path, which it bends by '
+                        'centimetres.'),
+        DeclareLaunchArgument(
+            'smooth_yaw', default_value='true',
+            description='waypoint_loader: smooth the heading column.'),
+        DeclareLaunchArgument(
+            'smooth_speed', default_value='true',
+            description='waypoint_loader: rate-limit the speed column.'),
+        DeclareLaunchArgument(
             'sim_wheelbase', default_value='0.0',
             description='Override the SIMULATOR wheelbase only (m); 0.0 = use the '
                         'platform value for both sides. Use it to model steady-state '
@@ -409,10 +420,8 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'steering_time_constant', default_value='0.0',
             description='Simulator first-order steering actuation lag (s). 0.0 = '
-                        'ideal. Measured on the gosling1 F1/10 as ~0.05 s of '
-                        'first-order lag behind ~0.12 s of transport delay; feed '
-                        'the transport delay to the controller separately via '
-                        'estimated_delay, which this simulator does not model.'),
+                        'ideal. Lag only: this simulator does not model transport '
+                        'delay.'),
         DeclareLaunchArgument(
             'acceleration_time_constant', default_value='0.0',
             description='Simulator first-order acceleration actuation lag (s). '
@@ -514,6 +523,8 @@ def generate_launch_description():
             'file_path': waypoints_csv,
             'target_frame_id': map_frame,
             'resample_spacing': LaunchConfiguration('resample_spacing'),
+            **{name: ParameterValue(LaunchConfiguration(name), value_type=bool)
+               for name in ('smooth_path', 'smooth_yaw', 'smooth_speed')},
         }],
         remappings=[
             ('waypoint_loader/path', 'trajectory/path'),
