@@ -143,17 +143,14 @@ class AckermannPurePursuit(BaseTrajectoryTracker):
 
         # Speed command
         target_speed = self._get_target_speed() or 0.0
-        speed_cmd: float
         if abs(self.speed_Kp) > 0.0:
-            speed_cmd = self._pid_speed(target_speed, self.speed)
+            self.acc_cmd, self.velocity_cmd = self._speed_command(target_speed, self.speed)
         else:
-            speed_cmd = target_speed
-        speed_cmd = float(np.clip(speed_cmd, -self.MAX_SPEED, self.MAX_SPEED))
+            self.acc_cmd = 0.0
+            self.velocity_cmd = float(np.clip(target_speed, self.MIN_SPEED, self.MAX_SPEED))
 
         # Publish
         self.delta_cmd = self.desired_steering_angle
-        self.velocity_cmd = speed_cmd
-        self.acc_cmd = 0.0
         self._publish_command()
 
         if self.publish_twist_topic:
@@ -165,6 +162,19 @@ class AckermannPurePursuit(BaseTrajectoryTracker):
     # ------------------------------------------------------------------
     # PID speed controller
     # ------------------------------------------------------------------
+
+    def _speed_command(self, target: float, measured: float):
+        """Return ``(acceleration, speed)`` to publish for the PID speed loop.
+
+        The PID output is an acceleration demand. The published speed is one step of
+        it from the measured speed, the same form the MPC nodes publish. Sending the
+        PID output itself as the speed gives a loop gain of ``-Kp`` on a vehicle that
+        reaches the commanded speed within a tick, which oscillates for ``Kp > 1``. Here
+        the error shrinks by ``1 - Kp * dt`` per tick: no overshoot up to ``Kp = 1 / dt``.
+        """
+        accel = float(np.clip(self._pid_speed(target, measured), self.MAX_DECEL, self.MAX_ACCEL))
+        speed = float(np.clip(measured + accel * self.sample_time, self.MIN_SPEED, self.MAX_SPEED))
+        return accel, speed
 
     def _pid_speed(self, target: float, measured: float) -> float:
         error = target - measured
