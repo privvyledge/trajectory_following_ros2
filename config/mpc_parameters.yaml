@@ -39,6 +39,12 @@
     use_speed_profile: True
     max_lateral_accel: 3.0
     min_reference_speed: 0.3
+    # reference_start: where the horizon reference begins. 'projection' = at the
+    #   vehicle's own arc length (needs use_speed_profile); 'anchor' = distance_tolerance
+    #   ahead, the earlier behaviour, which cruises above the profile (about +0.2 m/s
+    #   at distance_tolerance 0.2 on an F1/10). Pin 'anchor' per platform only to
+    #   reproduce earlier results or as a rollback.
+    reference_start: projection
     # NOTE: 27 is a GUESS for the 4-Tec 2.0 VXL — measure the real lock-to-lock angle and
     # set it here. A sim test at 35 confirmed tight corners want >27 (4.9% of ticks) but did
     # NOT lower corner CTE, so steering authority is not the CTE bottleneck (the lookahead/

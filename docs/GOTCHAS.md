@@ -192,10 +192,10 @@ the result. Consequences worth knowing:
 - **Intruders rank by *when* the keep-out bites, not how deep.** Two obstacles both on the
   reference are both ~0 m from it, so a plain minimum-distance rank ties and can pick the
   farther one. Do not "simplify" this back to `d.min(axis=1)`.
-- **Ego is in the point set on purpose.** `xref[:, 0]` is anchored `distance_tolerance`
-  *ahead* of the vehicle, so the vehicle's own position is otherwise uncovered — during an
-  avoidance swerve the car is off-reference by construction, and an obstacle on top of it
-  must not rank as irrelevant.
+- **Ego is in the point set on purpose.** `xref[:, 0]` sits on the path — at the vehicle's
+  projection, or `distance_tolerance` *ahead* under `reference_start: anchor` — so the
+  vehicle's own position is otherwise uncovered: during an avoidance swerve the car is
+  off-reference by construction, and an obstacle on top of it must not rank as irrelevant.
 
 Selection runs in `base_tracker._control_timer_callback` *after* the reference is built,
 not in `_obstacle_callback` (which has no horizon) and not in a node override (the packing

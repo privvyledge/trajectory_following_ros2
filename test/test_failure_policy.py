@@ -256,7 +256,8 @@ def test_stats_header_and_row_have_matching_widths(tmp_path):
     # New columns are appended, never inserted: the analysis scripts index this
     # file positionally as well as by name. Assert the tail order explicitly so a
     # column added in the middle fails here rather than silently shifting them.
-    assert header[-2:] == ['forward_escape_active', 'breakaway_floor']
+    assert header[-4:] == ['forward_escape_active', 'breakaway_floor',
+                           'reference_start_s', 'counter_branch_escapes']
 
 
 def test_safety_brake_command_sheds_speed_and_keeps_solver_steering():

@@ -150,6 +150,25 @@ class Trajectory(object):
         #: Expect one per reverse cusp actually driven; anything more wants looking at.
         self.counter_branch_escapes = 0
 
+        # Where the horizon reference starts. 'projection' starts it at the vehicle's
+        # own arc length on the path; 'anchor' starts it at the look-ahead target
+        # (GOAL_DIS ahead), which makes the position cost pull the vehicle above its
+        # speed profile by about GOAL_DIS per horizon and is kept to reproduce earlier
+        # results. The projection start is used only on the arc-length path with the
+        # speed profile on and a speed target given; anything else uses the anchor
+        # (see reference_start_effective).
+        self.reference_start = 'projection'
+        #: Start actually used by the last calc_ref_trajectory call, and its arc length.
+        self.reference_start_effective = None
+        self.reference_start_s = float('nan')
+        #: Continuous arc length of the vehicle's foot point (arc-length path only).
+        self.projection_arc_length = None
+        #: Deceleration (m/s², magnitude) of the reference's braking envelope.
+        self.reference_decel = 3.0
+        #: Stop the reference just past the terminator. The owning node clears it on a
+        #: lap that continues, so the vehicle carries its speed through the seam.
+        self.stop_at_end = True
+
     def _is_recorded_direction_reversal(self, speeds, anchor_index, local_index):
         """Does the route's recorded travel direction flip between the two indices?
 
@@ -340,11 +359,25 @@ class Trajectory(object):
                 self._anchor_advance_budget -= advance
             self._previous_projection_position = pos.copy()
 
+            # Continuous foot-point arc length for a projection-start reference. It
+            # may walk at most 0.5 m (the budget's banked-allowance cap) past the next
+            # waypoint while the gated index lags the vehicle; past that it trails the
+            # vehicle until the index catches up, as the anchor does by more. It never
+            # moves backwards except where the index anchor itself restarted.
+            s_proj = trajectory_utils.projected_arc_length(
+                waypoints[:, :2], cum_dist, pos, proj_index,
+                s_limit=cum_dist[min(proj_index + 1, len(cum_dist) - 1)] + 0.5)
+            restarted = not gated or advance > max_advance + 1e-9
+            if self.projection_arc_length is not None and not restarted:
+                s_proj = max(s_proj, self.projection_arc_length)
+            self.projection_arc_length = s_proj
+
             self.previous_index = proj_index  # feed back as next tick's floor
             self.projection_status = status
             return indices, distances
 
         self.projection_status = None  # legacy gate cannot distinguish lost from end-of-path
+        self.projection_arc_length = None
 
         indices, distances = trajectory_utils.find_closest_waypoints(waypoints[:, :2], state,
                                                                      current_index=current_index,
@@ -386,9 +419,60 @@ class Trajectory(object):
             intersections = np.array(intersections) + position[:, :2]
         return intersections
 
+    def _projection_reference_args(self, trajectory, target_speed, speed_cap,
+                                   predicted_position, prediction_reach):
+        """Generator arguments for a projection-start reference, or {} for the anchor.
+
+        Also records which start was used and where (reference_start_effective,
+        reference_start_s).
+        """
+        active = (self.reference_start == 'projection' and self.arclength_index_advance
+                  and self.projection_arc_length is not None and self.use_speed_profile
+                  and target_speed is not None and trajectory is self.trajectory)
+        self.reference_start_effective = 'projection' if active else 'anchor'
+        if not active:
+            return {}
+        tc = self.trajectory_key_to_column
+        cum_dist = trajectory[:, tc['cum_dist']]
+        legs = trajectory_utils.directed_legs(cum_dist, trajectory[:, tc['speed']],
+                                              deadband=self.REVERSE_SPEED_DEADBAND)
+        start = self.projection_arc_length
+        if predicted_position is not None:
+            # Delay compensation: the solver starts from the state predicted at the end
+            # of the delay, so the reference starts where that state projects onto the
+            # path -- searched only a short way ahead of the measured projection and
+            # never across a cusp.
+            segment = int(np.clip(np.searchsorted(cum_dist, start, side='right') - 1,
+                                  0, len(cum_dist) - 1))
+            predicted = trajectory_utils.projected_arc_length(
+                trajectory[:, [tc['x'], tc['y']]], cum_dist, predicted_position, segment,
+                s_limit=start + abs(prediction_reach) + 0.5)
+            leg = int(min(np.searchsorted(legs[1], start, side='right'), len(legs[1]) - 1))
+            start = min(max(start, predicted), float(legs[1][leg]))
+        stop = None
+        if self.stop_at_end:
+            # The terminator is the first waypoint less than GOAL_DIS from the end
+            # (where the projection reports end_of_path). Stop the reference just past
+            # it, so the vehicle reaches it at a crawl and it stays reachable.
+            terminal = np.flatnonzero(cum_dist[-1] - cum_dist < self.GOAL_DIS)
+            t_idx = int(terminal[0]) if len(terminal) else len(cum_dist) - 1
+            gap = cum_dist[t_idx + 1] - cum_dist[t_idx] if t_idx + 1 < len(cum_dist) else 0.0
+            stop = min(cum_dist[t_idx] + max(0.05, gap), cum_dist[-1])
+        self.reference_start_s = float(start)
+        return {'start_arc_length': start, 'speed_cap': speed_cap,
+                'stop_arc_length': stop, 'decel_limit': self.reference_decel, 'legs': legs}
+
     def calc_ref_trajectory(self, state, trajectory, current_index, dt, prediction_horizon, lookahead_time=1.0, lookahead=15.0,
                             num_points_to_interpolate=0, target_speed=None,
-                            compute_auxiliary_waypoints=True):
+                            compute_auxiliary_waypoints=True, speed_cap=None,
+                            predicted_position=None, prediction_reach=0.0):
+        """Reference over the horizon from the current state.
+
+        ``speed_cap`` (projection start only) caps every stage; without it the cap is
+        ``max_reference_speed``. ``predicted_position`` is the delay-compensated
+        position the solver will start from, ``prediction_reach`` how far (m) it may
+        lie ahead along the path.
+        """
         if state is None:
             state = self.state
 
@@ -421,6 +505,12 @@ class Trajectory(object):
         except IndexError:
             return current_index, None, None, None, None
 
+        start_args = self._projection_reference_args(
+            trajectory, target_speed, speed_cap, predicted_position, prediction_reach)
+        if not start_args:
+            self.reference_start_s = float(
+                trajectory[target_index, self.trajectory_key_to_column['cum_dist']])
+
         # The controller paths consume only target_index and reference_trajectory.
         # Preserve the legacy auxiliary outputs for external callers, but let the
         # real-time control loop skip three full-path geometry scans plus a B-spline
@@ -435,7 +525,8 @@ class Trajectory(object):
                     a_lat_max=self.a_lat_max,
                     use_speed_profile=self.use_speed_profile,
                     v_min=self.min_reference_speed,
-                    v_max=self.max_reference_speed)
+                    v_max=self.max_reference_speed,
+                    **start_args)
             return target_index, reference_trajectory, None, None, None
 
         # find the next waypoint using the line intersection formula and compare to the above then pick one
@@ -522,7 +613,8 @@ class Trajectory(object):
                 a_lat_max=self.a_lat_max,
                 use_speed_profile=self.use_speed_profile,
                 v_min=self.min_reference_speed,
-                v_max=self.max_reference_speed)
+                v_max=self.max_reference_speed,
+                **start_args)
 
         return target_index, reference_trajectory, goal_waypoint1, goal_waypoint2, goal_waypoint3
 
@@ -541,6 +633,7 @@ class Trajectory(object):
         # projection re-acquires ungated at the new start
         self._anchor_advance_budget = 0.0
         self._previous_projection_position = None
+        self.projection_arc_length = None
 
     def is_goal_reached(self, x, y, vel, goal=None, goal_tolerance=None):
         """True when the vehicle is at the final goal: within goal_tolerance of

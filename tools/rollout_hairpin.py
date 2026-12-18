@@ -7,8 +7,9 @@ Faithful to the failing sim:
   - adapter p-vector layout, acados-internal warm start (no per-tick reseeding)
   - base_tracker failure semantics: hold last good cmd on isolated failure,
     zero cmd + u_prev-from-echo after >=5 consecutive failures
-Usage: python3 tools/rollout_hairpin.py [variant]
+Usage: python3 tools/rollout_hairpin.py [variant] [--reference-start projection|anchor]
   variant: baseline | quadslack | merit | funnel | mirror | zerowarm | bias
+  --reference-start: where the horizon reference starts (default projection, as the node)
 """
 import os
 import sys
@@ -17,7 +18,15 @@ import tempfile
 import numpy as np
 import pandas as pd
 
-VARIANT = sys.argv[1] if len(sys.argv) > 1 else 'baseline'
+_ARGS = sys.argv[1:]
+REFERENCE_START = 'projection'
+if '--reference-start' in _ARGS:
+    _i = _ARGS.index('--reference-start')
+    REFERENCE_START = _ARGS[_i + 1]
+    del _ARGS[_i:_i + 2]
+if REFERENCE_START not in ('projection', 'anchor'):
+    sys.exit(f'--reference-start must be projection or anchor, got {REFERENCE_START!r}')
+VARIANT = _ARGS[0] if _ARGS else 'baseline'
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 import matplotlib  # noqa: E402
@@ -184,6 +193,9 @@ traj.min_reference_speed = 0.3
 traj.max_reference_speed = VMAX
 traj.arclength_index_advance = True
 traj.projection_window = 5.0
+traj.reference_start = REFERENCE_START
+traj.reference_decel = abs(AMIN)
+print(f'reference_start={REFERENCE_START}')
 # anchor mid-path (offline shortcut; sim reaches here by driving from idx 0)
 traj.previous_index = START_IDX
 traj.current_index = START_IDX
@@ -273,7 +285,7 @@ for tick in range(TICKS):
     current_idx, ref, _, _, _ = traj.calc_ref_trajectory(
         state=None, trajectory=None, current_index=None,
         dt=DT, prediction_horizon=N, lookahead_time=1.0, lookahead=30.0,
-        num_points_to_interpolate=N, target_speed=tgt_speed)
+        num_points_to_interpolate=N, target_speed=tgt_speed, speed_cap=VMAX)
     if ref is None:
         print(f"tick {tick}: end of path (idx {current_idx})")
         break

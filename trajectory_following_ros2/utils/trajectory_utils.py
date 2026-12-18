@@ -316,6 +316,50 @@ def directed_legs(cum_dist, signed_speed, deadband=0.05, min_run=0.10):
     return starts, ends, signs, peaks
 
 
+def projected_arc_length(waypoints, cum_dist, position, index, s_limit=np.inf):
+    """Arc length of the foot point of ``position`` on the path near waypoint ``index``.
+
+    Projects onto the two segments adjacent to ``index`` and keeps the nearer foot
+    point. When the vehicle lies beyond the end of the forward segment (the foot point
+    clamps at its end), the projection walks on along the following segments while
+    that keeps happening, but never past ``s_limit``. It walks only while the vehicle
+    is past each segment's end, so it cannot jump onto a later stretch of route that
+    merely lies nearby (a reverse leg retracing the forward one).
+
+    Segments shorter than 1e-6 m are skipped. If every candidate is degenerate the
+    result is ``cum_dist[index]``.
+    """
+    p = np.asarray(position, dtype=float).reshape(-1)[:2]
+    n = len(waypoints)
+    index = int(min(max(index, 0), n - 1))
+
+    def foot(a):
+        """(t, distance, arc) of the foot point on segment [a, a+1], or None."""
+        if a < 0 or a + 1 >= n:
+            return None
+        d = waypoints[a + 1, :2] - waypoints[a, :2]
+        seg_len = float(np.hypot(d[0], d[1]))
+        if seg_len < 1e-6:
+            return None
+        t = float(np.clip((p - waypoints[a, :2]) @ d / seg_len ** 2, 0.0, 1.0))
+        dist = float(np.linalg.norm(waypoints[a, :2] + t * d - p))
+        return t, dist, float(cum_dist[a] + t * seg_len)
+
+    candidates = [(foot(a), a) for a in (index - 1, index)]
+    candidates = [(f, a) for f, a in candidates if f is not None]
+    if not candidates:
+        return float(min(cum_dist[index], s_limit))
+    (t, _, s), a = min(candidates, key=lambda c: c[0][1])
+    # Walk forward while the vehicle is past the end of the current segment.
+    while t >= 1.0 and a + 1 < n - 1 and s < s_limit:
+        a += 1
+        f = foot(a)
+        if f is None:
+            continue
+        t, _, s = f
+    return float(min(s, s_limit))
+
+
 def project_index_and_lookahead(waypoints, cum_dist, position, floor_index=0,
                                 lookahead_distance=0.0, projection_window=5.0,
                                 max_search_radius=np.inf, max_advance=np.inf):
@@ -1367,10 +1411,99 @@ def s_curve_velocity_profile(distance, max_vel, accel, decel, jerk):
     return time_points, velocity_profile
 
 
+def _reference_from_projection(trajectory, init_pose, cols, horizon, v_target, dt, a_lat_max,
+                               v_min, v_max, start_arc_length, speed_cap, stop_arc_length,
+                               decel_limit, legs):
+    """Speed-profile reference that starts at the vehicle's own arc length.
+
+    The anchor-start reference (below) begins at the look-ahead target, so stage k
+    sits that far ahead of where the vehicle should be at time k and the position
+    cost drags the vehicle above its speed profile. Starting at the projection
+    removes that pull, and with it the only thing that got the vehicle off a
+    near-zero stretch of the recorded profile and through a reversal. So this
+    variant brings its own rules:
+
+    - **Direction** is the sign of the directed leg (``directed_legs``) holding the
+      stage, so a stage short of a cusp is never reversed and one past it never
+      forward.
+    - **Floor** ``min(v_min, cap, leg peak)`` lifts the start pile and any slow
+      stretch inside a leg to creep speed, never above what that leg was recorded
+      at, and never to zero inside a leg, so nothing can strand the vehicle short of
+      a cusp or the end.
+    - **Braking envelope** ``sqrt(2 * decel_limit * (s_stop - s))`` stops the
+      reference at each cusp, and at ``stop_arc_length`` on the final leg, at a
+      feasible deceleration. The recurrence ``e <- e - dt*sqrt(2*a*e)`` reaches zero
+      in finitely many steps, so the reference always crosses a cusp into the next
+      leg rather than stalling short of it. Leaving a cusp is a step up to the
+      floor, as pulling away from rest is.
+    - **Cap** is ``speed_cap`` when given, else ``v_max``, else ``|v_target|``.
+    """
+    cum_dist = trajectory[:, cols['cum_dist']]
+    signed_speed_col = trajectory[:, cols['speed']]
+    speed_col = np.abs(signed_speed_col)
+    kappa_col = np.abs(trajectory[:, cols['curvature']])
+    if speed_cap is not None:
+        cap = abs(float(speed_cap))
+    elif v_max is not None:
+        cap = abs(float(v_max))
+    else:
+        cap = abs(float(v_target))
+    if legs is None:
+        legs = directed_legs(cum_dist, signed_speed_col)
+    starts, ends, signs, peaks = legs
+    last_leg = len(ends) - 1
+    curv_limit = a_lat_max is not None and a_lat_max > 0.0
+    eps = 1e-3
+
+    s = float(start_arc_length)
+    s_samples = [s]
+    v_samples = []
+    for _ in range(horizon):
+        # side='right': a stage exactly at a cusp belongs to the leg it starts, so it
+        # moves on instead of resting on the old leg's zero envelope.
+        leg = int(min(np.searchsorted(ends, s, side='right'), last_leg))
+        v_h = min(cap, float(np.interp(s, cum_dist, speed_col)))
+        if curv_limit:
+            kappa = float(np.interp(s, cum_dist, kappa_col))
+            v_h = min(v_h, float(np.sqrt(a_lat_max / max(kappa, eps))))
+        floor = min(max(0.0, v_min), cap, float(peaks[leg]))
+        v_h = min(max(v_h, floor), cap)
+        s_stop = ends[leg] if leg < last_leg else np.inf
+        if stop_arc_length is not None:
+            s_stop = min(s_stop, float(stop_arc_length))
+        if decel_limit is not None and np.isfinite(s_stop):
+            v_h = min(v_h, float(np.sqrt(2.0 * abs(decel_limit) * max(s_stop - s, 0.0))))
+        v_samples.append(float(signs[leg]) * v_h)
+        s = s + dt * v_h
+        s_samples.append(s)
+    v_samples.append(v_samples[-1])
+
+    interp_to_fit = np.asarray(s_samples)
+    waypoint_dict = {}
+    for waypoint_key in ['x', 'y', 'cum_dist', 'curvature']:
+        waypoint_dict[waypoint_key + '_ref'] = np.interp(
+            interp_to_fit, cum_dist, trajectory[:, cols[waypoint_key]])
+    waypoint_dict['yaw_ref'] = fix_angle_reference(
+        interpolate_angles(interp_to_fit, cum_dist, trajectory[:, cols['yaw']]),
+        init_pose[:, 3].item())
+    waypoint_dict['vel_ref'] = np.asarray(v_samples)
+    return waypoint_dict
+
+
 def generate_reference_trajectory_by_interpolation(trajectory, init_pose, closest_index, waypoint_keys_to_columns,
                                                    horizon, v_target=None, dt=0.02,
                                                    a_lat_max=0.0, use_speed_profile=False,
-                                                   v_min=0.0, v_max=None):
+                                                   v_min=0.0, v_max=None, start_arc_length=None,
+                                                   speed_cap=None, stop_arc_length=None,
+                                                   decel_limit=None, legs=None):
+    # start_arc_length selects the projection-start reference (see
+    # _reference_from_projection); it needs a speed target and the speed profile.
+    # Without it everything below runs exactly as before.
+    if start_arc_length is not None and v_target is not None and use_speed_profile:
+        return _reference_from_projection(
+            trajectory, init_pose, waypoint_keys_to_columns, horizon, v_target, dt, a_lat_max,
+            v_min, v_max, start_arc_length, speed_cap, stop_arc_length, decel_limit, legs)
+
     # (3) Find the reference trajectory using distance or time interpolation.
     #     WARNING: this function does not correctly handle cases where the car is far from the recorded path!
     #     Ill-defined behavior/speed.

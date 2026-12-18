@@ -76,6 +76,13 @@
     use_speed_profile: True
     max_lateral_accel: 3.0
     min_reference_speed: 0.3
+    # Obstacle runs keep the earlier reference start (distance_tolerance ahead).
+    # Starting the reference at the vehicle's projection lets the car park against a
+    # keep-out that cuts deep into the path: an optimal standstill that the progress
+    # watchdog reads as a deliberate stop (F1/10 sim, obstacle 0.41 m into the
+    # keep-out: projection 0/2 runs completed, anchor 2/2). The cost is the anchor's
+    # cruise overshoot (+0.1 to +0.2 m/s on the F1/10).
+    reference_start: anchor
 
     # acados C-code generation + Cython wrapper (regenerate when the obstacle
     # structure / horizon changes).

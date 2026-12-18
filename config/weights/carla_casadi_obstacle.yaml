@@ -182,6 +182,13 @@
     # CasADi-vs-acados A/B should pin BOTH files to the same value first.
     max_lateral_accel: 1.2
     min_reference_speed: 0.3
+    # Obstacle runs keep the earlier reference start (distance_tolerance ahead).
+    # Starting the reference at the vehicle's projection lets the car park against a
+    # keep-out that cuts deep into the path: an optimal standstill that the progress
+    # watchdog reads as a deliberate stop (F1/10 sim, obstacle 0.41 m into the
+    # keep-out: projection 0/2 runs completed, anchor 2/2). The cost is the anchor's
+    # cruise overshoot (+0.1 to +0.2 m/s on the F1/10).
+    reference_start: anchor
 
     # Reference anchor distance. Platform default 5.0 m over-anchors and cuts the
     # R~12 m corners; 2.5 m tracks the near path. Do NOT drop below ~2.5 (stalls).

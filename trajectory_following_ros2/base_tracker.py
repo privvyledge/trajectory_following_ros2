@@ -51,6 +51,8 @@ _SPEED_PAIRING_WINDOW_S = 0.5
 # above any plausible publish period (a 1 Hz feed is already slow for avoidance) so a
 # normal feed never trips it.
 _SILENT_OBSTACLE_FEED_S = 2.0
+# Accepted values of the reference_start parameter (see _declare_common_parameters).
+_REFERENCE_STARTS = ("projection", "anchor")
 # Lateral offset below which an obstacle counts as sitting *on* the reference rather
 # than to one side of it, for the projection-merge side test.
 _ON_REFERENCE_TOLERANCE_M = 0.05
@@ -395,6 +397,9 @@ class BaseTrajectoryTracker(Node, ABC):
                 # Its own column because an intervention run is unreadable if the
                 # published speed silently differs from the solver's proposal.
                 'breakaway_floor',
+                # Arc length where this tick's reference starts, and the running
+                # count of counter-branch escapes (one per reverse cusp driven).
+                'reference_start_s', 'counter_branch_escapes',
             ])
             self._solver_log_fh.flush()
             self.get_logger().info(f'Solver stats logging to {path}')
@@ -683,6 +688,7 @@ class BaseTrajectoryTracker(Node, ABC):
             # callback may have rebound on another thread since the solve.
             pose = ego_pose if ego_pose is not None else (
                 float('nan'), float('nan'), float('nan'))
+            trajectory = getattr(self, 'trajectory', None)
             previous_log_ms = self._last_solver_log_ms
             log_started = time.monotonic()
             self._solver_log_writer.writerow([
@@ -732,6 +738,8 @@ class BaseTrajectoryTracker(Node, ABC):
                 int(bool(getattr(self, '_no_progress_active', False))),
                 int(bool(getattr(self, '_forward_escape_active', False))),
                 f"{getattr(self, '_breakaway_applied', 0.0):.6f}",
+                f"{getattr(trajectory, 'reference_start_s', float('nan')):.6f}",
+                int(getattr(trajectory, 'counter_branch_escapes', 0)),
             ])
             self._solver_log_fh.flush()
             self._last_solver_log_ms = (time.monotonic() - log_started) * 1e3
@@ -780,7 +788,12 @@ class BaseTrajectoryTracker(Node, ABC):
                 'Default False: a legitimately saturated last-good command (max steer '
                 'mid-corner, max-speed cruise) is safer to hold through a transient '
                 'failure than to zero.')))
-        self.declare_parameter('distance_tolerance', 0.2)
+        self.declare_parameter(
+            'distance_tolerance', 0.2,
+            ParameterDescriptor(description=(
+                'Look-ahead distance (m) of the target waypoint; the route ends when the '
+                'vehicle is this close to its last waypoint. Under reference_start '
+                "'anchor' the horizon reference also starts this far ahead.")))
         self.declare_parameter(
             'goal_tolerance', 0.0,
             ParameterDescriptor(description=(
@@ -867,6 +880,12 @@ class BaseTrajectoryTracker(Node, ABC):
         # so the projection cannot leap to end-of-path points sitting physically near
         # the start on a closed loop; must be < loop length and > one tick's travel.
         self.declare_parameter('projection_window', 5.0)
+        # Where the horizon reference starts: 'projection' = at the vehicle's own arc
+        # length on the path; 'anchor' = at the look-ahead target distance_tolerance
+        # ahead, the earlier behaviour, which drives the vehicle above its speed
+        # profile (by ~0.2 m/s at distance_tolerance 0.2 on an F1/10). Kept to
+        # reproduce earlier results and as a per-platform rollback.
+        self.declare_parameter('reference_start', 'projection')
         self.declare_parameter(
             'loop', 0,
             ParameterDescriptor(
@@ -1016,6 +1035,14 @@ class BaseTrajectoryTracker(Node, ABC):
         self.max_lateral_accel = self._gp('max_lateral_accel')
         self.arclength_index_advance = self._gp('arclength_index_advance')
         self.projection_window = self._gp('projection_window')
+        self.reference_start = str(self._gp('reference_start'))
+        if self.reference_start not in _REFERENCE_STARTS:
+            # Fatal: an A/B arm or a platform pin that silently ran the other start
+            # would be worse than not starting.
+            raise ValueError(
+                f"reference_start must be one of {_REFERENCE_STARTS}, "
+                f"got '{self.reference_start}'")
+        self.get_logger().info(f'Reference start: {self.reference_start}')
         self.min_reference_speed = self._gp('min_reference_speed')
         self.breakaway_speed = self._gp('breakaway_speed')
         self.breakaway_engage_speed = self._gp('breakaway_engage_speed')
@@ -1156,6 +1183,7 @@ class BaseTrajectoryTracker(Node, ABC):
         self._u_prev_from_echo = False
         self._warned_twist_frame = False
         self._warned_pose_frame = False
+        self._warned_reference_fallback = False
         # These are latest-value holders, not history buffers: the control loop
         # (control_rate Hz) pushes one frame per tick and the debug publisher
         # (debug_frequency Hz) consumes the most recent one. With maxsize=1,
@@ -1685,10 +1713,11 @@ class BaseTrajectoryTracker(Node, ABC):
         spans ``v * prediction_time``, so it scales with speed for free, and "behind"
         needs no heading test: the horizon only runs forward.
 
-        Ego joins the point set because ``xref[:, 0]`` is anchored ``distance_tolerance``
-        *ahead* of the vehicle, leaving the vehicle's own position uncovered — during an
-        avoidance swerve the car is off-reference by construction, and an obstacle on top
-        of it must not rank as irrelevant.
+        Ego joins the point set because ``xref[:, 0]`` need not be where the vehicle is:
+        it sits on the path (at the vehicle's projection, or ``distance_tolerance`` ahead
+        under ``reference_start: anchor``), and during an avoidance swerve the car is
+        off-reference by construction, so an obstacle on top of it must not rank as
+        irrelevant.
 
         Obstacles whose keep-out actually bites somewhere on the window sort first, by
         the earliest stage at which it bites; the rest follow by distance to the window.
@@ -2548,12 +2577,41 @@ class BaseTrajectoryTracker(Node, ABC):
 
         # 7. Reference trajectory
         target_speed = self._get_target_speed()
+        # Projection-start reference inputs (ignored under reference_start 'anchor').
+        # The cap is the speed limit, and the desired speed when one is set; the
+        # route profile shapes each stage below it. The reference stops just past the
+        # terminator only on the run's last lap.
+        speed_cap = float(self.MAX_SPEED)
+        if abs(self.desired_speed) > 0.0:
+            speed_cap = min(speed_cap, abs(float(self.desired_speed)))
+        self.trajectory.reference_decel = abs(float(self.MAX_DECEL))
+        self.trajectory.stop_at_end = (
+            self.loop == 0 or (self.loop > 0 and self._loop_count + 1 >= self.loop))
+        x0_predicted = None
+        if self.delay_compensation_enabled and self.estimated_delay > 0.0:
+            # Predicted before the reference is built, so the reference can start
+            # where the solver's delayed initial state will be.
+            with self.mutex:
+                u_prev_now = self.u_prev.copy()
+            x0_predicted = trajectory_utils.predict_state_rk4(
+                np.array([x, y, vel, psi]), u_prev_now.flatten(),
+                self.estimated_delay, self.WHEELBASE)
         self.current_idx, ref_traj, _, _, _ = self.trajectory.calc_ref_trajectory(
             state=None, trajectory=None, current_index=None,
             dt=self.sample_time, prediction_horizon=self.horizon,
             lookahead_time=1.0, lookahead=30.0,
             num_points_to_interpolate=self.horizon, target_speed=target_speed,
-            compute_auxiliary_waypoints=False)
+            compute_auxiliary_waypoints=False, speed_cap=speed_cap,
+            predicted_position=None if x0_predicted is None else x0_predicted[:2],
+            prediction_reach=abs(vel) * self.estimated_delay)
+        if (self.reference_start == 'projection' and ref_traj is not None
+                and self.trajectory.reference_start_effective == 'anchor'
+                and not self._warned_reference_fallback):
+            self._warned_reference_fallback = True
+            self.get_logger().warn(
+                "reference_start is 'projection' but this run uses the anchor start: "
+                'it needs arclength_index_advance, use_speed_profile and a speed '
+                'target (route speeds or desired_speed).')
 
         # Terminator (single path): the lap is finished if calc_ref_trajectory found no
         # waypoints ahead (ref_traj is None — the usual case on dense/closed paths,
@@ -2624,7 +2682,7 @@ class BaseTrajectoryTracker(Node, ABC):
 
         if self.delay_compensation_enabled and self.estimated_delay > 0.0:
             x0_raw = x0.copy()
-            x0 = trajectory_utils.predict_state_rk4(
+            x0 = x0_predicted if x0_predicted is not None else trajectory_utils.predict_state_rk4(
                 x0_raw, u_prev_snapshot.flatten(), self.estimated_delay, self.WHEELBASE)
             self.get_logger().info(
                 f'Delay compensation ({self.estimated_delay * 1e3:.0f} ms): x0 '
@@ -2930,6 +2988,11 @@ class BaseTrajectoryTracker(Node, ABC):
         self.trajectory.a_lat_max = self.max_lateral_accel
         self.trajectory.min_reference_speed = self.min_reference_speed
         self.trajectory.max_reference_speed = self.MAX_SPEED
+        if (self.trajectory.reference_start != self.reference_start
+                or self.trajectory.arclength_index_advance != self.arclength_index_advance):
+            # The stored foot point belongs to the other mode; start it afresh.
+            self.trajectory.projection_arc_length = None
+        self.trajectory.reference_start = self.reference_start
         self.trajectory.arclength_index_advance = self.arclength_index_advance
         self.trajectory.projection_window = self.projection_window
 
@@ -3383,6 +3446,9 @@ class BaseTrajectoryTracker(Node, ABC):
         # weights; the snapshot restores them if the batch is rejected.
         bounds_changed = False
         prev_bounds = (self.MIN_SPEED, self.MAX_SPEED, self.MAX_DECEL, self.MAX_ACCEL)
+        # Applied only once the whole batch is accepted: a rejected batch must not
+        # leave the controller on a different reference start than ROS reports.
+        pending_reference_start = None
         for param in params:
             success = True
             if param.name == 'robot_frame':
@@ -3452,6 +3518,13 @@ class BaseTrajectoryTracker(Node, ABC):
             elif param.name == 'projection_window':
                 self.projection_window = param.value
                 self._apply_speed_policy()
+            elif param.name == 'reference_start':
+                if param.value in _REFERENCE_STARTS:
+                    pending_reference_start = param.value
+                else:
+                    success = False
+                    self.get_logger().error(
+                        f'reference_start must be one of {_REFERENCE_STARTS}.')
             elif param.name == 'min_speed':
                 # Same rule as _read_parameters: without allow_reversing the lower speed
                 # bound is pinned to 0, or a live set would re-enable reverse.
@@ -3608,6 +3681,9 @@ class BaseTrajectoryTracker(Node, ABC):
                 f'Param change: {changes} success={result.successful}')
         if bounds_changed:
             self._apply_bound_change(result, prev_bounds)
+        if pending_reference_start is not None and result.successful:
+            self.reference_start = pending_reference_start
+            self._apply_speed_policy()
         if (failure_policy_changed and result.successful
                 and self.solver_failure_mode == 'hold_last'
                 and self.solver_failure_hold_count == 0
