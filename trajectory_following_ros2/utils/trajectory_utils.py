@@ -257,6 +257,65 @@ def nearest_index_in_window(waypoints, cum_dist, position, floor_index=0,
     return int(window_indices[np.argmin(distances[window_indices])])
 
 
+def directed_legs(cum_dist, signed_speed, deadband=0.05, min_run=0.10):
+    """Split a route into directed legs at the reversals of its recorded speed.
+
+    Only samples with ``|v| >= deadband`` carry a direction. A run of one sign shorter
+    than ``min_run`` metres of arc is noise (a recorded stop dithers around zero, and
+    restoring signs after smoothing leaves flips in the last few centimetres) and is
+    absorbed by the run before it, or by the run after it when it is the first. A
+    cusp sits midway between the last sample of one direction and the first of the
+    next, where the recorded vehicle was stopped.
+
+    :param cum_dist: (N,) cumulative arc length.
+    :param signed_speed: (N,) recorded signed speed.
+    :return: ``(starts, ends, signs, peaks)``, one entry per leg: arc-length bounds
+        (the first starts at ``cum_dist[0]``, the last ends at ``cum_dist[-1]``), the
+        travel direction (+1/-1) and the leg's peak ``|v|``.
+    """
+    cum_dist = np.asarray(cum_dist, dtype=float)
+    v = np.asarray(signed_speed, dtype=float)
+    moving = np.flatnonzero(np.abs(v) >= deadband)
+    if len(moving) == 0:
+        peak = float(np.max(np.abs(v))) if len(v) else 0.0
+        return (np.array([cum_dist[0]]), np.array([cum_dist[-1]]),
+                np.array([1.0]), np.array([peak]))
+
+    # Runs of constant sign over the moving samples: [first, last, sign].
+    sign = np.sign(v[moving])
+    breaks = np.flatnonzero(np.diff(sign) != 0) + 1
+    firsts = np.concatenate(([0], breaks))
+    lasts = np.concatenate((breaks - 1, [len(moving) - 1]))
+    runs = [[int(moving[f]), int(moving[la]), float(sign[f])] for f, la in zip(firsts, lasts)]
+
+    merged = []
+    for run in runs:
+        short = cum_dist[run[1]] - cum_dist[run[0]] < min_run
+        if merged and (short or merged[-1][2] == run[2]):
+            merged[-1][1] = run[1]
+        else:
+            merged.append(run)
+    if len(merged) > 1 and cum_dist[merged[0][1]] - cum_dist[merged[0][0]] < min_run:
+        merged[1][0] = merged[0][0]
+        merged.pop(0)
+    # Absorbing a short run can leave two same-sign neighbours; join them.
+    legs = [merged[0]]
+    for run in merged[1:]:
+        if run[2] == legs[-1][2]:
+            legs[-1][1] = run[1]
+        else:
+            legs.append(run)
+
+    cusps = [0.5 * (cum_dist[a[1]] + cum_dist[b[0]]) for a, b in zip(legs[:-1], legs[1:])]
+    starts = np.array([cum_dist[0]] + cusps)
+    ends = np.array(cusps + [cum_dist[-1]])
+    signs = np.array([leg[2] for leg in legs])
+    peaks = np.array([
+        float(np.max(np.abs(v[(cum_dist >= lo) & (cum_dist <= hi)]), initial=0.0))
+        for lo, hi in zip(starts, ends)])
+    return starts, ends, signs, peaks
+
+
 def project_index_and_lookahead(waypoints, cum_dist, position, floor_index=0,
                                 lookahead_distance=0.0, projection_window=5.0,
                                 max_search_radius=np.inf, max_advance=np.inf):

@@ -40,6 +40,48 @@ import trajectory_following_ros2.utils.filters as filters
 import trajectory_following_ros2.utils.trajectory_utils as trajectory_utils
 
 
+def leg_speed_profile(xy, speed, vx, smooth, start_vel, accel_limit, time_constant,
+                      deadband):
+    """Signed speed profile of a route and its travel direction per waypoint.
+
+    The direction comes from the route's directed legs (``directed_legs``): one sign
+    per stretch between reversals, so stationary samples and the sign dithering of a
+    recorded stop take the direction of the leg they sit in.
+
+    With ``smooth``, the unsigned ``speed`` is smoothed one leg at a time. One filter
+    over the whole route lags by arc length: it carried the forward leg's speed
+    through every reversal onto the reverse leg (0.8 m/s onto a leg recorded at
+    0.27 m/s) and never reached the recorded final stop (a CARLA route ended at
+    7.3 m/s, which no stopped vehicle can match at the goal). So each leg starts from
+    rest after a reversal (``start_vel`` on the first) and is braked to rest at its
+    end at ``accel_limit``. Without ``smooth`` the recorded ``vx`` is returned
+    unchanged.
+
+    :return: ``(signed_speed, signs)``, both (N,).
+    """
+    xy = np.asarray(xy, dtype=float)
+    cum_dist = np.asarray(trajectory_utils.cumulative_distance_along_path(xy), dtype=float)
+    _, leg_ends, leg_signs, _ = trajectory_utils.directed_legs(
+        cum_dist, vx, deadband=deadband)
+    leg_index = np.minimum(np.searchsorted(leg_ends, cum_dist, side='left'),
+                           len(leg_ends) - 1)
+    signs = leg_signs[leg_index]
+    if not smooth:
+        return np.asarray(vx, dtype=float), signs
+
+    data = np.column_stack([xy, np.asarray(speed, dtype=float)])
+    magnitude = np.zeros(len(data))
+    for leg in range(len(leg_ends)):
+        rows = np.flatnonzero(leg_index == leg)
+        if len(rows) == 0:
+            continue
+        mag, _ = trajectory_utils.dynamic_smoothing_velocity(
+                0, start_vel if leg == 0 else 0.0, accel_limit, time_constant, data[rows])
+        to_end = np.maximum(leg_ends[leg] - cum_dist[rows], 0.0)
+        magnitude[rows] = np.minimum(np.abs(mag), np.sqrt(2.0 * accel_limit * to_end))
+    return magnitude * signs, signs
+
+
 class WaypointLoaderNode(Node):
     """Load waypoints from a CSV file and publish as Path, speed, and MarkerArray."""
 
@@ -298,18 +340,15 @@ class WaypointLoaderNode(Node):
             # Yaw recomputation deferred until after smooth_speed (below) so that the
             # vx signs used to determine forward/reverse are from the final speed profile.
 
-        if self.smooth_speed:
-            # smooth_speed operates on the unsigned magnitude for the speed profile shape,
-            # then the sign is restored from the original vx column sign. A deadband treats
-            # |vx| < reverse_speed_threshold as forward, removing the sign-flip dithering of
-            # a noisy near-stationary start (where recorded vx oscillates around zero).
-            vx = self.csv_data["vx"].to_numpy()
-            signs = np.sign(vx)
-            signs[np.abs(vx) < self.reverse_speed_threshold] = 1.0
-            smoothed_mag, _ = trajectory_utils.dynamic_smoothing_velocity(
-                    0, self.smooth_speed_start_vel, self.smooth_speed_accel_limit, self.smooth_speed_time_constant,
-                    self.csv_data.loc[:, ['x', 'y', 'speed']].to_numpy())
-            self.csv_data["vx"] = smoothed_mag * signs
+        xy = self.csv_data[["x", "y"]].to_numpy(dtype=float)
+        vx, signs = leg_speed_profile(
+            xy, self.csv_data["speed"].to_numpy(dtype=float),
+            self.csv_data["vx"].to_numpy(dtype=float),
+            smooth=self.smooth_speed, start_vel=self.smooth_speed_start_vel,
+            accel_limit=self.smooth_speed_accel_limit,
+            time_constant=self.smooth_speed_time_constant,
+            deadband=self.reverse_speed_threshold)
+        self.csv_data["vx"] = vx
 
         if self.smooth_path:
             # Recompute yaw from the smoothed (x, y) using the sign of vx to determine
@@ -320,12 +359,11 @@ class WaypointLoaderNode(Node):
             # discontinuity — the heading stays constant through the stop-and-reverse.
             xs = self.csv_data["x"].to_numpy()
             ys = self.csv_data["y"].to_numpy()
-            vxs = self.csv_data["vx"].to_numpy()
             dx = np.diff(xs)
             dy = np.diff(ys)
-            seg_signs = np.sign(vxs[:-1])   # one sign per segment
-            # Same deadband as the speed sign above: near-zero vx counts as forward.
-            seg_signs[np.abs(vxs[:-1]) < self.reverse_speed_threshold] = 1.0
+            # One sign per segment from the directed legs, so a leg braked to rest at a
+            # reversal keeps its heading instead of flipping on the near-zero samples.
+            seg_signs = signs[:-1]
             yaws = np.arctan2(dy * seg_signs, dx * seg_signs)
             yaws = np.append(yaws, yaws[-1])  # repeat terminal heading for last waypoint
             self.csv_data["yaw"] = yaws
