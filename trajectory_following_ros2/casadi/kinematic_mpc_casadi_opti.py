@@ -579,8 +579,11 @@ class KinematicMPCCasadiOpti(object):
 
         sl_mpc = np.zeros((self.horizon, self.nu))  # or return None
         error_message = None
+        solver_stats = None
         try:
             sol = self.solver()  # todo: make this an attribute
+            # Read once: each sol.stats() call rebuilds the whole stats dict.
+            solver_stats = sol.stats()
 
             # warmstarting
             self.mpc.set_value(sol.value_parameters())
@@ -592,16 +595,18 @@ class KinematicMPCCasadiOpti(object):
                 sl_mpc = sol.value(self.sl_dv)
             z_ref = sol.value(self.z_ref)
             u_prev = sol.value(self.previous_input)
-            iteration_count = sol.stats()["iter_count"]
+            iteration_count = solver_stats["iter_count"]
 
-            cost = sol.value(self.mpc.f)
-            g = sol.value(self.mpc.g)
+            # Not evaluated every solve: nothing reads them, and together with lbg/ubg
+            # below they cost ~4 ms of a ~22 ms IPOPT solve (N=25). Re-enable to debug.
+            # cost = sol.value(self.mpc.f)
+            # g = sol.value(self.mpc.g)
             lam_g = sol.value(self.mpc.lam_g)
             lam_x = None  # sol.value(self.mpc.lam_x)
             lam_p = None  # sol.value(self.mpc.lam_p)
 
-            self.lbg = sol.value(self.mpc.lbg)
-            self.ubg = sol.value(self.mpc.ubg)
+            # self.lbg = sol.value(self.mpc.lbg)
+            # self.ubg = sol.value(self.mpc.ubg)
             u_rate = sol.value(self.u_rate_dv)
             # jerk = sol.value(self.jerk_dv)
             # delta_rate = sol.value(self.delta_rate_dv)
@@ -610,26 +615,26 @@ class KinematicMPCCasadiOpti(object):
             # for index in range(g.size):
             #     print(f"{self.lbg[index]} <= {g[index]} <= {self.ubg[index]}")
 
-            return_state = sol.stats()["return_status"]
-            success = sol.stats()["success"]
+            return_state = solver_stats["return_status"]
+            success = solver_stats["success"]
 
-            t_proc_callback_fun = sol.stats()["t_proc_callback_fun"]
-            t_proc_nlp_f = sol.stats()["t_proc_nlp_f"]
-            t_proc_nlp_g = sol.stats()["t_proc_nlp_g"]
-            t_proc_nlp_grad = sol.stats()["t_proc_nlp_grad"]
-            t_proc_nlp_grad_f = sol.stats()["t_proc_nlp_grad_f"]
-            t_proc_nlp_hess_l = sol.stats()["t_proc_nlp_hess_l"]
-            t_proc_nlp_jac_g = sol.stats()["t_proc_nlp_jac_g"]
-            t_proc_total = sol.stats()["t_proc_total"]
+            t_proc_callback_fun = solver_stats["t_proc_callback_fun"]
+            t_proc_nlp_f = solver_stats["t_proc_nlp_f"]
+            t_proc_nlp_g = solver_stats["t_proc_nlp_g"]
+            t_proc_nlp_grad = solver_stats["t_proc_nlp_grad"]
+            t_proc_nlp_grad_f = solver_stats["t_proc_nlp_grad_f"]
+            t_proc_nlp_hess_l = solver_stats["t_proc_nlp_hess_l"]
+            t_proc_nlp_jac_g = solver_stats["t_proc_nlp_jac_g"]
+            t_proc_total = solver_stats["t_proc_total"]
 
-            t_wall_callback_fun = sol.stats()["t_wall_callback_fun"]
-            t_wall_nlp_f = sol.stats()["t_wall_nlp_f"]
-            t_wall_nlp_g = sol.stats()["t_wall_nlp_g"]
-            t_wall_nlp_grad = sol.stats()["t_wall_nlp_grad"]
-            t_wall_nlp_grad_f = sol.stats()["t_wall_nlp_grad_f"]
-            t_wall_nlp_hess_l = sol.stats()["t_wall_nlp_hess_l"]
-            t_wall_nlp_jac_g = sol.stats()["t_wall_nlp_jac_g"]
-            t_wall_total = sol.stats()["t_wall_total"]
+            t_wall_callback_fun = solver_stats["t_wall_callback_fun"]
+            t_wall_nlp_f = solver_stats["t_wall_nlp_f"]
+            t_wall_nlp_g = solver_stats["t_wall_nlp_g"]
+            t_wall_nlp_grad = solver_stats["t_wall_nlp_grad"]
+            t_wall_nlp_grad_f = solver_stats["t_wall_nlp_grad_f"]
+            t_wall_nlp_hess_l = solver_stats["t_wall_nlp_hess_l"]
+            t_wall_nlp_jac_g = solver_stats["t_wall_nlp_jac_g"]
+            t_wall_total = solver_stats["t_wall_total"]
             # print(sol.stats())  # todo:
             is_opt = True
 
@@ -679,13 +684,16 @@ class KinematicMPCCasadiOpti(object):
 
         solve_time = time.process_time() - st
 
+        # A successful solve already holds its stats: the warm-start set_value() above
+        # marks the stack unsolved, so self.mpc.stats() would raise here and return {}.
         # Opti.stats() raises (Assertion "solved()") when the stack was never successfully
         # solved — the cold warm-up solve in __init__ before parameters are set, or a solve
         # that threw. Guard it so solve() always returns a dict instead of crashing.
-        try:
-            solver_stats = self.mpc.stats()
-        except Exception:
-            solver_stats = {}
+        if solver_stats is None:
+            try:
+                solver_stats = self.mpc.stats()
+            except Exception:
+                solver_stats = {}
 
         sol_dict = {'u_control': u_mpc[0, :],
                     'u_mpc': u_mpc,
