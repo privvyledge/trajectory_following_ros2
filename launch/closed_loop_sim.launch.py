@@ -429,6 +429,27 @@ def generate_launch_description():
                         'that chain tracks its command closely enough that the fit '
                         'is only weakly identified.'),
         DeclareLaunchArgument(
+            'sim_command_interface', default_value='acceleration',
+            description="Which drive field moves the SIMULATOR: 'acceleration' (a "
+                        "non-zero drive.acceleration is applied as sent) or 'speed' "
+                        '(drive.acceleration is ignored and the plant follows '
+                        'drive.speed, as an F1/10 VESC stack does). The three '
+                        'sim_speed_* args below apply only to speed.'),
+        DeclareLaunchArgument(
+            'sim_speed_rate_limit', default_value='0.0',
+            description='Simulator speed-command rate limit (m/s^2), like '
+                        'ackermann_to_vesc (2.5 on gosling1). 0.0 = off.'),
+        DeclareLaunchArgument(
+            'sim_speed_loop_delay', default_value='0.0',
+            description='Simulator speed-loop transport delay (s), rounded to '
+                        'simulation steps. gosling1 (2026-12-19): first wheel motion '
+                        '38-49 ms after a command.'),
+        DeclareLaunchArgument(
+            'sim_speed_loop_time_constant', default_value='0.0',
+            description='Simulator first-order speed-loop time constant (s). '
+                        'gosling1 (2026-12-19): t90 ~0.28-0.33 s with ~45 ms delay, '
+                        'so ~0.11 s. First order cannot show its 13-20% overshoot.'),
+        DeclareLaunchArgument(
             'step_on_command', default_value='false',
             description='Lockstep the simulator to the controller: advance physics '
                         'one dt only when a new drive command arrives, instead of '
@@ -460,6 +481,15 @@ def generate_launch_description():
             'estimated_delay', default_value='0.0',
             description='Total round-trip delay (s) propagated forward when '
                         'delay_compensation_enabled is true (0 = no propagation).'),
+        DeclareLaunchArgument(
+            'speed_command_mode', default_value='',
+            description="Controller speed command: 'state' (measured speed + a0*dt) "
+                        "or 'integrated' (last published speed + a0*dt, held near "
+                        "'state'). Empty = keep the YAML/overlay value."),
+        DeclareLaunchArgument(
+            'speed_command_max_lead', default_value='',
+            description="Largest gap (m/s) between the 'integrated' and 'state' "
+                        'commands. Empty = keep the YAML/overlay value.'),
         DeclareLaunchArgument(
             'delay_compensation_method', default_value='forward_simulation',
             description='Delay-compensation method (currently forward_simulation).'),
@@ -553,6 +583,10 @@ def generate_launch_description():
         'noise_std_psi': 0.0,
         'steering_time_constant': LaunchConfiguration('steering_time_constant'),
         'acceleration_time_constant': LaunchConfiguration('acceleration_time_constant'),
+        'command_interface': LaunchConfiguration('sim_command_interface'),
+        'speed_rate_limit': LaunchConfiguration('sim_speed_rate_limit'),
+        'speed_loop_delay': LaunchConfiguration('sim_speed_loop_delay'),
+        'speed_loop_time_constant': LaunchConfiguration('sim_speed_loop_time_constant'),
     }]
     # Built in an OpaqueFunction so the platform overlay's PHYSICAL vehicle params
     # (wheelbase, steer/speed/accel limits) can be resolved and applied to the
@@ -725,10 +759,20 @@ def generate_launch_description():
             'desired_speed': ParameterValue(desired_speed, value_type=float),
         }
 
+        # Speed-command form: wired only when set, after the overlays, so an empty
+        # launch arg leaves a platform/weights pin in force instead of overriding it.
+        speed_command_params = {}
+        _mode = LaunchConfiguration('speed_command_mode').perform(context).strip()
+        if _mode:
+            speed_command_params['speed_command_mode'] = _mode
+        _lead = LaunchConfiguration('speed_command_max_lead').perform(context).strip()
+        if _lead:
+            speed_command_params['speed_command_max_lead'] = float(_lead)
+
         def _params(solver_dict, tail_dict):
             return ([params_file, reference_params, solver_dict] + overlays
                     + [failure_policy_params, obstacle_feed_params,
-                       path_source_params, tail_dict])
+                       path_source_params, speed_command_params, tail_dict])
 
         return [
             Node(

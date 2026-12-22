@@ -53,6 +53,15 @@
     max_accel: 2.5
     max_decel: -2.5
 
+    # Publish the speed as a ramp at the planned acceleration (last published speed +
+    # a0*dt), not as measured speed + a0*dt. gosling1 follows the speed field through
+    # its own VESC speed loop (~45 ms delay, ~0.11 s lag), so re-anchoring every
+    # command to the odometry keeps it permanently behind. In a car-like sim (3 runs
+    # each, 2026-12-22) 'state' took 46-49 s with CTE max 0.15-0.24 m; 'integrated'
+    # took 42.7-43.2 s with CTE max 0.03 m, matching the ideal-actuator sim.
+    speed_command_mode: integrated
+    speed_command_max_lead: 0.5
+
     use_speed_profile: True
     max_lateral_accel: 3.0
     min_reference_speed: 0.3

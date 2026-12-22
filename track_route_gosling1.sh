@@ -81,6 +81,12 @@ ROBOT_FRAME="${ROBOT_FRAME:-base_link}"
 # to expect, so change the two together.
 TRACK_MAX_SPEED="${TRACK_MAX_SPEED:-1.0}"
 
+# Acceleration box and speed-command form, also pinned in the weights file and only
+# asserted here. The box matches ackermann_to_vesc's 2.5 m/s^2 speed limiter (max_decel
+# is its negative); 'integrated' publishes the speed as a ramp for the VESC speed loop.
+TRACK_MAX_ACCEL="${TRACK_MAX_ACCEL:-2.5}"
+TRACK_SPEED_COMMAND_MODE="${TRACK_SPEED_COMMAND_MODE:-integrated}"
+
 # Steering cap, DEGREES at the road wheel.
 #
 # Deliberately NOT the platform YAML's 27 deg, which its own comment flags as a
@@ -395,6 +401,9 @@ except ValueError: sys.exit(0 if '$got'.strip().lower()=='$3'.strip().lower() el
   _p "$node"   max_steer               "$TRACK_MAX_STEER_DEG"
   _p "$node"   min_steer               "-${TRACK_MAX_STEER_DEG}"
   _p "$node"   max_speed               "$TRACK_MAX_SPEED"
+  _p "$node"   max_accel               "$TRACK_MAX_ACCEL"
+  _p "$node"   max_decel               "-${TRACK_MAX_ACCEL}"
+  _p "$node"   speed_command_mode      "$TRACK_SPEED_COMMAND_MODE"
   _p "$node"   allow_reversing         true
   _p "$node"   arclength_index_advance true
   _p "$node"   control_rate            "$CONTROL_RATE"

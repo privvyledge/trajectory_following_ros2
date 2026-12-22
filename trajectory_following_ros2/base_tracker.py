@@ -53,6 +53,7 @@ _SPEED_PAIRING_WINDOW_S = 0.5
 _SILENT_OBSTACLE_FEED_S = 2.0
 # Accepted values of the reference_start parameter (see _declare_common_parameters).
 _REFERENCE_STARTS = ("projection", "anchor")
+_SPEED_COMMAND_MODES = ("state", "integrated")
 # Lateral offset below which an obstacle counts as sitting *on* the reference rather
 # than to one side of it, for the projection-merge side test.
 _ON_REFERENCE_TOLERANCE_M = 0.05
@@ -886,6 +887,20 @@ class BaseTrajectoryTracker(Node, ABC):
         # profile (by ~0.2 m/s at distance_tolerance 0.2 on an F1/10). Kept to
         # reproduce earlier results and as a per-platform rollback.
         self.declare_parameter('reference_start', 'projection')
+        # How the published speed is formed from a solve. 'state' = the plan's
+        # one-step speed, measured speed + a0*dt, so every command restarts from the
+        # odometry and from rest is capped at max_accel*dt. 'integrated' = the last
+        # published speed + a0*dt: the command ramps at the planned acceleration like
+        # a speed setpoint on a vehicle with its own speed loop (an F1/10 VESC), so
+        # tick-to-tick changes never exceed max_accel*dt and a stopped car's command
+        # keeps rising until it moves. To stop a stalled car winding it up, it is held
+        # within `speed_command_max_lead` of the 'state' command, and it never crosses
+        # zero ahead of the plan. Restart-only.
+        self.declare_parameter('speed_command_mode', 'state')
+        # m/s. Steady lead of a speed setpoint over a first-order speed loop at
+        # acceleration a is about a * (tau + delay); 2.5 * (0.11 + 0.045) = 0.39 on
+        # gosling1 (2026-12-19), less the a*dt already in the 'state' command.
+        self.declare_parameter('speed_command_max_lead', 0.5)
         self.declare_parameter(
             'loop', 0,
             ParameterDescriptor(
@@ -1043,6 +1058,17 @@ class BaseTrajectoryTracker(Node, ABC):
                 f"reference_start must be one of {_REFERENCE_STARTS}, "
                 f"got '{self.reference_start}'")
         self.get_logger().info(f'Reference start: {self.reference_start}')
+        self.speed_command_mode = str(self._gp('speed_command_mode')).strip().lower()
+        if self.speed_command_mode not in _SPEED_COMMAND_MODES:
+            # Fatal for the same reason as reference_start.
+            raise ValueError(
+                f"speed_command_mode must be one of {_SPEED_COMMAND_MODES}, "
+                f"got '{self.speed_command_mode}'")
+        self.speed_command_max_lead = max(0.0, float(self._gp('speed_command_max_lead')))
+        self.get_logger().info(
+            f'Speed command: {self.speed_command_mode}'
+            + (f' (max lead {self.speed_command_max_lead:.2f} m/s)'
+               if self.speed_command_mode == 'integrated' else ''))
         self.min_reference_speed = self._gp('min_reference_speed')
         self.breakaway_speed = self._gp('breakaway_speed')
         self.breakaway_engage_speed = self._gp('breakaway_engage_speed')
@@ -1099,6 +1125,8 @@ class BaseTrajectoryTracker(Node, ABC):
         self.cumulative_distance = 0.0
 
         self.acc_cmd = self.delta_cmd = self.velocity_cmd = 0.0
+        # The speed last sent to the vehicle: the base of the 'integrated' command.
+        self._last_published_speed = 0.0
         # Breakaway-floor latch: engaged while the vehicle is stalled against a
         # command that wants motion, released once it is measurably rolling.
         # `_breakaway_sign` is the commanded direction captured at engage; a change
@@ -2783,7 +2811,8 @@ class BaseTrajectoryTracker(Node, ABC):
                 # Unpack result (only the optimal solve updates the applied command).
                 self.acc_cmd = result.accel_cmd
                 self.delta_cmd = result.steering_cmd
-                self.velocity_cmd = result.velocity_cmd
+                self.velocity_cmd = self._speed_command(
+                    result.velocity_cmd, result.accel_cmd)
                 self.jerk_cmd = result.jerk_cmd
                 self.delta_rate_cmd = result.steering_rate_cmd
 
@@ -3265,7 +3294,28 @@ class BaseTrajectoryTracker(Node, ABC):
             self.delta_rate_cmd = float(
                 np.clip(self.delta_rate_cmd, -self.MAX_STEER_RATE, self.MAX_STEER_RATE))
 
+    def _speed_command(self, state_speed, accel):
+        """Speed to publish for an optimal solve, per ``speed_command_mode``.
+
+        ``state_speed`` is the plan's one-step speed (measured speed + a0*dt) and
+        ``accel`` the planned a0. In 'integrated' mode the command is the last
+        published speed advanced by a0*dt, held within ``speed_command_max_lead`` of
+        ``state_speed`` so a stalled vehicle cannot wind it up, and set to zero rather
+        than crossing zero before the plan does (a stop must not become a reverse
+        command while the vehicle is still rolling forward, nor the reverse).
+        """
+        state_speed = float(state_speed)
+        if self.speed_command_mode != 'integrated':
+            return state_speed
+        lead = self.speed_command_max_lead
+        speed = self._last_published_speed + float(accel) * self.sample_time
+        speed = float(np.clip(speed, state_speed - lead, state_speed + lead))
+        if np.sign(speed) != np.sign(state_speed):
+            speed = 0.0
+        return speed
+
     def _publish_command(self):
+        self._last_published_speed = float(self.velocity_cmd)
         msg = AckermannDriveStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self.robot_frame
