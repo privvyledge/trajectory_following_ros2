@@ -10,6 +10,7 @@ Subclasses implement two abstract methods:
   _build_integrator() -- set up backend-specific integrator once in __init__
   _step(x, u) -> np.ndarray -- advance state by one dt
 """
+import collections
 import math
 from abc import ABC, abstractmethod
 
@@ -77,6 +78,27 @@ class BaseSimulator(Node, ABC):
         # First-order actuation lag time constants (s); 0.0 = instantaneous
         self.declare_parameter('steering_time_constant', 0.0)
         self.declare_parameter('acceleration_time_constant', 0.0)
+        # Command interface of the plant. 'acceleration' (default): a non-zero
+        # drive.acceleration is applied directly and only a speed-only command tracks
+        # its speed. 'speed': drive.acceleration is ignored and the plant follows
+        # drive.speed, as an F1/10 VESC stack does (ackermann_to_vesc forwards the
+        # speed only). The three knobs below model that path and apply only here.
+        self.declare_parameter(
+            'command_interface', 'acceleration',
+            pd(description="'acceleration' | 'speed'. Which drive field moves the plant."))
+        self.declare_parameter(
+            'speed_rate_limit', 0.0,
+            pd(description='Speed-mode command rate limit (m/s^2), like '
+                           'ackermann_to_vesc: each command is clamped to the previous '
+                           'one +/- limit*dt. 0.0 = off.'))
+        self.declare_parameter(
+            'speed_loop_delay', 0.0,
+            pd(description='Speed-mode transport delay (s) before the speed loop, '
+                           'rounded to whole simulation steps. 0.0 = none.'))
+        self.declare_parameter(
+            'speed_loop_time_constant', 0.0,
+            pd(description='Speed-mode first-order speed-loop time constant (s). '
+                           '0.0 = the commanded speed is reached in one step.'))
         # Gaussian sensor noise std devs; 0.0 = no noise
         self.declare_parameter('noise_std_x', 0.0)
         self.declare_parameter('noise_std_y', 0.0)
@@ -118,6 +140,14 @@ class BaseSimulator(Node, ABC):
         self.dt = self.sample_time = 1.0 / self.update_rate
         self._tau_steer = gp('steering_time_constant')
         self._tau_accel = gp('acceleration_time_constant')
+        self._command_interface = str(gp('command_interface')).strip().lower()
+        if self._command_interface not in ('acceleration', 'speed'):
+            raise ValueError(
+                "command_interface must be 'acceleration' or 'speed', "
+                f"got '{self._command_interface}'")
+        self._speed_rate_limit = max(0.0, float(gp('speed_rate_limit')))
+        self._speed_loop_delay = max(0.0, float(gp('speed_loop_delay')))
+        self._tau_speed = max(0.0, float(gp('speed_loop_time_constant')))
         self._noise_std_x = gp('noise_std_x')
         self._noise_std_y = gp('noise_std_y')
         self._noise_std_v = gp('noise_std_v')
@@ -159,6 +189,14 @@ class BaseSimulator(Node, ABC):
         # Lockstep mode: set by the command callback, consumed by the timer.
         self._new_command = False
 
+        # Speed-interface state: the rate-limited command and the delay line that
+        # feeds the speed loop (one entry per simulation step).
+        self._speed_cmd_limited = self.speed
+        self._last_speed_cmd_time = None
+        n_delay = int(round(self._speed_loop_delay / self.sample_time))
+        self._speed_delay_line = collections.deque(
+            [self.speed] * (n_delay + 1), maxlen=n_delay + 1)
+
     def _setup_pub_sub(self):
         self.br = TransformBroadcaster(self)
         self.ackermann_cmd_sub = self.create_subscription(
@@ -190,7 +228,11 @@ class BaseSimulator(Node, ABC):
         self.u_prev[:, :] = self.uk
         self.delta_cmd = data.drive.steering_angle
         self.velocity_cmd = data.drive.speed
-        self._track_speed_cmd = data.drive.acceleration == 0.0
+        if self._command_interface == 'speed':
+            self.velocity_cmd = self._rate_limit_speed_command(self.velocity_cmd)
+            self._track_speed_cmd = True
+        else:
+            self._track_speed_cmd = data.drive.acceleration == 0.0
         if self._track_speed_cmd:
             self.acc_cmd = (self.velocity_cmd - self.speed) / self.sample_time
         else:
@@ -198,6 +240,41 @@ class BaseSimulator(Node, ABC):
         self.uk[0, 0] = self.acc_cmd
         self.uk[1, 0] = self.delta_cmd
         self._new_command = True
+
+    def _rate_limit_speed_command(self, speed_cmd: float) -> float:
+        """Clamp a speed command to the previous one +/- ``speed_rate_limit * dt``.
+
+        Mirrors ackermann_to_vesc, which limits the commanded speed (not the measured
+        one) per received message, in both directions and through zero. ``dt`` is the
+        time since the previous command; in lockstep mode each command is one step.
+        """
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if self._speed_rate_limit > 0.0:
+            dt = self.sample_time
+            if not self.step_on_command and self._last_speed_cmd_time is not None:
+                elapsed = now - self._last_speed_cmd_time
+                if elapsed > 0.0:
+                    dt = elapsed
+            max_step = self._speed_rate_limit * dt
+            speed_cmd = float(np.clip(speed_cmd, self._speed_cmd_limited - max_step,
+                                      self._speed_cmd_limited + max_step))
+        self._last_speed_cmd_time = now
+        self._speed_cmd_limited = float(speed_cmd)
+        return self._speed_cmd_limited
+
+    def _speed_loop_acceleration(self) -> float:
+        """Acceleration that steps the speed loop exactly over one sample.
+
+        The delayed command is approached as ``1 - exp(-t / tau)``; with ``tau == 0``
+        it is reached in one step, as the acceleration interface's speed-only path does.
+        """
+        self._speed_delay_line.append(self.velocity_cmd)
+        target = self._speed_delay_line[0]
+        if self._tau_speed > 0.0:
+            gain = -math.expm1(-self.sample_time / self._tau_speed)
+        else:
+            gain = 1.0
+        return gain * (target - self.speed) / self.sample_time
 
     def _slew_steering(self, delta_cmd: float) -> float:
         """Move the steering toward ``delta_cmd`` by at most ``max_steer_rate * dt``.
@@ -230,7 +307,9 @@ class BaseSimulator(Node, ABC):
         # A speed-only command holds the speed, not the acceleration it first needed.
         # Holding that acceleration for n steps takes a stop from v to (1 - n) * v, so a
         # late controller would reverse or speed the vehicle up instead of stopping it.
-        if self._track_speed_cmd:
+        if self._command_interface == 'speed':
+            uk[0, 0] = self._speed_loop_acceleration()
+        elif self._track_speed_cmd:
             uk[0, 0] = (self.velocity_cmd - self.speed) / self.sample_time
 
         # Steering slew limit, applied before the actuation lag.
