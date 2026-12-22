@@ -2812,7 +2812,8 @@ class BaseTrajectoryTracker(Node, ABC):
                 self.acc_cmd = result.accel_cmd
                 self.delta_cmd = result.steering_cmd
                 self.velocity_cmd = self._speed_command(
-                    result.velocity_cmd, result.accel_cmd)
+                    result.velocity_cmd, result.accel_cmd,
+                    obstacle_active=bool(selected) or self._safety_hold)
                 self.jerk_cmd = result.jerk_cmd
                 self.delta_rate_cmd = result.steering_rate_cmd
 
@@ -3294,7 +3295,7 @@ class BaseTrajectoryTracker(Node, ABC):
             self.delta_rate_cmd = float(
                 np.clip(self.delta_rate_cmd, -self.MAX_STEER_RATE, self.MAX_STEER_RATE))
 
-    def _speed_command(self, state_speed, accel):
+    def _speed_command(self, state_speed, accel, obstacle_active=False):
         """Speed to publish for an optimal solve, per ``speed_command_mode``.
 
         ``state_speed`` is the plan's one-step speed (measured speed + a0*dt) and
@@ -3303,9 +3304,15 @@ class BaseTrajectoryTracker(Node, ABC):
         ``state_speed`` so a stalled vehicle cannot wind it up, and set to zero rather
         than crossing zero before the plan does (a stop must not become a reverse
         command while the vehicle is still rolling forward, nor the reverse).
+
+        While an obstacle is selected or the safety hold is latched it returns
+        ``state_speed``: the braking envelope and the hold's admissibility test judge
+        the proposal and the measured speed, and an integrated setpoint can lead the
+        vehicle by up to the lead cap, which a rate-limited actuator then needs
+        ``lead / max_decel`` to cancel before any brake takes effect.
         """
         state_speed = float(state_speed)
-        if self.speed_command_mode != 'integrated':
+        if self.speed_command_mode != 'integrated' or obstacle_active:
             return state_speed
         lead = self.speed_command_max_lead
         speed = self._last_published_speed + float(accel) * self.sample_time

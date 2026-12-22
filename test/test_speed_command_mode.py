@@ -84,6 +84,14 @@ def test_command_is_pulled_up_when_the_car_runs_ahead_of_it():
     assert _command(t, 1.0, 0.0) == pytest.approx(0.5)
 
 
+def test_obstacles_or_a_latched_hold_fall_back_to_the_state_speed():
+    """The safety envelope judges the proposal; the published speed must match it."""
+    t = _tracker(last=0.6)
+    v = BaseTrajectoryTracker._speed_command(t, 0.3, A, obstacle_active=True)
+    assert v == pytest.approx(0.3)
+    assert BaseTrajectoryTracker._speed_command(t, 0.3, A) == pytest.approx(0.6 + A * DT)
+
+
 def test_publishing_records_the_base_including_zero_commands():
     t = mock.MagicMock()
     t.velocity_cmd, t.delta_cmd, t.acc_cmd = 0.42, 0.0, 0.0
