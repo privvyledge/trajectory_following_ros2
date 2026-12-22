@@ -69,6 +69,16 @@
     max_speed: 1.0
     min_speed: -1.0
 
+    # Acceleration box matched to the car's own limiter. ackermann_to_vesc clamps the
+    # commanded speed to prev +/- a*dt with a = 2.5 m/s^2, in both directions and
+    # through zero (vehicle.launch.py max_acceleration). Planning at the platform's
+    # 3.0 asks for changes the car silently ramps, so the plan and the vehicle drift
+    # apart; at 2.5 the limiter leaves routine MPC commands alone. Pinned here, not in
+    # platforms/f1tenth.yaml, so F1/10 sim results stay comparable. Keep in step with
+    # the car's max_acceleration if that ever changes.
+    max_accel: 2.5
+    max_decel: -2.5
+
     use_speed_profile: True
     max_lateral_accel: 3.0
     min_reference_speed: 0.3
