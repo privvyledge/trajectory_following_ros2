@@ -21,7 +21,9 @@ def _speed_sim(v0=0.0, rate_limit=0.0, delay=0.0, tau=0.0, step_on_command=True)
     sim.sample_time, sim._tau_steer, sim._tau_accel = DT, 0.0, 0.0
     sim._command_interface = 'speed'
     sim._speed_rate_limit, sim._tau_speed = rate_limit, tau
-    sim._speed_cmd_limited, sim._last_speed_cmd_time = v0, None
+    # A previous command at v0 arrived at t = 0, so the limiter is armed.
+    sim._speed_cmd_limited, sim._last_speed_cmd_time = v0, 0.0
+    sim._SPEED_LIMIT_MAX_GAP = BaseSimulator._SPEED_LIMIT_MAX_GAP
     n_delay = int(round(delay / DT))
     sim._speed_delay_line = collections.deque([v0] * (n_delay + 1), maxlen=n_delay + 1)
     sim._accel_actual = sim._delta_actual = 0.0
@@ -78,12 +80,30 @@ def test_rate_limit_is_symmetric_and_passes_through_zero():
 def test_rate_limit_uses_elapsed_time_between_commands_when_free_running():
     sim = _speed_sim(rate_limit=2.5, step_on_command=False)
     clock = sim.get_clock.return_value.now.return_value
-    clock.nanoseconds = 0
-    _command(sim, 1.0)                       # first command: one nominal step
+    clock.nanoseconds = int(0.05e9)          # 50 ms after the previous command
+    _command(sim, 1.0)
     assert sim.velocity_cmd == pytest.approx(0.125)
-    clock.nanoseconds = int(0.2e9)           # next command 0.2 s later
+    clock.nanoseconds = int(0.25e9)          # next command 0.2 s later
     _command(sim, 1.0)
     assert sim.velocity_cmd == pytest.approx(0.125 + 2.5 * 0.2)
+
+
+def test_first_command_passes_unlimited_like_the_driver():
+    sim = _speed_sim(rate_limit=2.5)
+    sim._last_speed_cmd_time = None
+    _command(sim, 1.0)
+    assert sim.velocity_cmd == pytest.approx(1.0)
+
+
+def test_command_after_a_one_second_gap_passes_unlimited():
+    sim = _speed_sim(rate_limit=2.5, step_on_command=False)
+    clock = sim.get_clock.return_value.now.return_value
+    clock.nanoseconds = int(0.2e9)
+    _command(sim, 1.0)
+    assert sim.velocity_cmd == pytest.approx(2.5 * 0.2)
+    clock.nanoseconds = int(1.21e9)          # 1.01 s later: limiter skipped
+    _command(sim, -1.0)
+    assert sim.velocity_cmd == pytest.approx(-1.0)
 
 
 def test_transport_delay_holds_the_old_command_for_whole_steps():

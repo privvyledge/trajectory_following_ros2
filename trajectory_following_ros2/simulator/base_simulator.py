@@ -241,23 +241,27 @@ class BaseSimulator(Node, ABC):
         self.uk[1, 0] = self.delta_cmd
         self._new_command = True
 
+    # ackermann_to_vesc skips its limiter after a gap this long (s).
+    _SPEED_LIMIT_MAX_GAP = 1.0
+
     def _rate_limit_speed_command(self, speed_cmd: float) -> float:
         """Clamp a speed command to the previous one +/- ``speed_rate_limit * dt``.
 
         Mirrors ackermann_to_vesc, which limits the commanded speed (not the measured
         one) per received message, in both directions and through zero. ``dt`` is the
-        time since the previous command; in lockstep mode each command is one step.
+        time between message arrivals; in lockstep mode each command is one step. Like
+        the driver, the first message and any message arriving 1.0 s or more after the
+        previous one pass unlimited.
         """
         now = self.get_clock().now().nanoseconds * 1e-9
-        if self._speed_rate_limit > 0.0:
+        if self._speed_rate_limit > 0.0 and self._last_speed_cmd_time is not None:
             dt = self.sample_time
-            if not self.step_on_command and self._last_speed_cmd_time is not None:
-                elapsed = now - self._last_speed_cmd_time
-                if elapsed > 0.0:
-                    dt = elapsed
-            max_step = self._speed_rate_limit * dt
-            speed_cmd = float(np.clip(speed_cmd, self._speed_cmd_limited - max_step,
-                                      self._speed_cmd_limited + max_step))
+            if not self.step_on_command:
+                dt = now - self._last_speed_cmd_time
+            if 0.0 < dt < self._SPEED_LIMIT_MAX_GAP:
+                max_step = self._speed_rate_limit * dt
+                speed_cmd = float(np.clip(speed_cmd, self._speed_cmd_limited - max_step,
+                                          self._speed_cmd_limited + max_step))
         self._last_speed_cmd_time = now
         self._speed_cmd_limited = float(speed_cmd)
         return self._speed_cmd_limited
