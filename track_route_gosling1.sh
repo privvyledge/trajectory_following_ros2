@@ -86,6 +86,7 @@ TRACK_MAX_SPEED="${TRACK_MAX_SPEED:-1.0}"
 # is its negative); 'integrated' publishes the speed as a ramp for the VESC speed loop.
 TRACK_MAX_ACCEL="${TRACK_MAX_ACCEL:-2.5}"
 TRACK_SPEED_COMMAND_MODE="${TRACK_SPEED_COMMAND_MODE:-integrated}"
+TRACK_SPEED_COMMAND_MAX_LEAD="${TRACK_SPEED_COMMAND_MAX_LEAD:-0.1}"
 
 # Steering cap, DEGREES at the road wheel.
 #
@@ -404,6 +405,8 @@ except ValueError: sys.exit(0 if '$got'.strip().lower()=='$3'.strip().lower() el
   _p "$node"   max_accel               "$TRACK_MAX_ACCEL"
   _p "$node"   max_decel               "-${TRACK_MAX_ACCEL}"
   _p "$node"   speed_command_mode      "$TRACK_SPEED_COMMAND_MODE"
+  _p "$node"   speed_command_rate_limit "$TRACK_MAX_ACCEL"
+  _p "$node"   speed_command_max_lead  "$TRACK_SPEED_COMMAND_MAX_LEAD"
   _p "$node"   allow_reversing         true
   _p "$node"   arclength_index_advance true
   _p "$node"   control_rate            "$CONTROL_RATE"
