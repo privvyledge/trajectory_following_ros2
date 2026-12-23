@@ -901,6 +901,13 @@ class BaseTrajectoryTracker(Node, ABC):
         # acceleration a is about a * (tau + delay); 2.5 * (0.11 + 0.045) = 0.39 on
         # gosling1 (2026-12-19), less the a*dt already in the 'state' command.
         self.declare_parameter('speed_command_max_lead', 0.5)
+        # m/s^2. Rate limit the actuator applies to each speed command before its speed
+        # loop sees it (ackermann_to_vesc: 2.5 on gosling1, against the previous
+        # limited command, using the time between messages, skipped after a gap of
+        # 1 s or more). 'integrated' advances that limited setpoint, so a zeroing
+        # intervention does not restart it from 0 when the car only dropped it by
+        # rate*dt. 0 = the actuator applies commands as sent. Restart-only.
+        self.declare_parameter('speed_command_rate_limit', 0.0)
         self.declare_parameter(
             'loop', 0,
             ParameterDescriptor(
@@ -1065,9 +1072,12 @@ class BaseTrajectoryTracker(Node, ABC):
                 f"speed_command_mode must be one of {_SPEED_COMMAND_MODES}, "
                 f"got '{self.speed_command_mode}'")
         self.speed_command_max_lead = max(0.0, float(self._gp('speed_command_max_lead')))
+        self.speed_command_rate_limit = max(
+            0.0, float(self._gp('speed_command_rate_limit')))
         self.get_logger().info(
             f'Speed command: {self.speed_command_mode}'
-            + (f' (max lead {self.speed_command_max_lead:.2f} m/s)'
+            + (f' (max lead {self.speed_command_max_lead:.2f} m/s, actuator rate limit '
+               f'{self.speed_command_rate_limit:.2f} m/s^2)'
                if self.speed_command_mode == 'integrated' else ''))
         self.min_reference_speed = self._gp('min_reference_speed')
         self.breakaway_speed = self._gp('breakaway_speed')
@@ -1126,7 +1136,10 @@ class BaseTrajectoryTracker(Node, ABC):
 
         self.acc_cmd = self.delta_cmd = self.velocity_cmd = 0.0
         # The speed last sent to the vehicle: the base of the 'integrated' command.
-        self._last_published_speed = 0.0
+        # The speed setpoint the actuator holds after its own rate limit, and the ROS
+        # time (s) of the last command, for the 'integrated' speed command.
+        self._speed_setpoint = 0.0
+        self._last_command_time = None
         # Breakaway-floor latch: engaged while the vehicle is stalled against a
         # command that wants motion, released once it is measurably rolling.
         # `_breakaway_sign` is the commanded direction captured at engage; a change
@@ -3299,8 +3312,8 @@ class BaseTrajectoryTracker(Node, ABC):
         """Speed to publish for an optimal solve, per ``speed_command_mode``.
 
         ``state_speed`` is the plan's one-step speed (measured speed + a0*dt) and
-        ``accel`` the planned a0. In 'integrated' mode the command is the last
-        published speed advanced by a0*dt, held within ``speed_command_max_lead`` of
+        ``accel`` the planned a0. In 'integrated' mode the command is the actuator's
+        setpoint (the last published speed after its rate limit) advanced by a0*dt, held within ``speed_command_max_lead`` of
         ``state_speed`` so a stalled vehicle cannot wind it up, and set to zero rather
         than crossing zero before the plan does (a stop must not become a reverse
         command while the vehicle is still rolling forward, nor the reverse).
@@ -3315,14 +3328,36 @@ class BaseTrajectoryTracker(Node, ABC):
         if self.speed_command_mode != 'integrated' or obstacle_active:
             return state_speed
         lead = self.speed_command_max_lead
-        speed = self._last_published_speed + float(accel) * self.sample_time
+        speed = self._speed_setpoint + float(accel) * self.sample_time
         speed = float(np.clip(speed, state_speed - lead, state_speed + lead))
         if np.sign(speed) != np.sign(state_speed):
             speed = 0.0
         return speed
 
+    #: ackermann_to_vesc skips its rate limit when commands are this far apart (s).
+    _ACTUATOR_LIMIT_MAX_GAP_S = 1.0
+
+    def _track_speed_setpoint(self, speed: float):
+        """Record the speed setpoint the actuator holds after this command.
+
+        Mirrors a command rate limiter like ackermann_to_vesc's: the change from the
+        previous limited setpoint is capped at ``speed_command_rate_limit * dt``, with
+        ``dt`` the time since the previous command; the first command, and one after
+        a gap of ``_ACTUATOR_LIMIT_MAX_GAP_S`` or more, pass unlimited.
+        """
+        now = self.get_clock().now().nanoseconds * 1e-9
+        rate = self.speed_command_rate_limit
+        if rate > 0.0 and self._last_command_time is not None:
+            dt = now - self._last_command_time
+            if 0.0 < dt < self._ACTUATOR_LIMIT_MAX_GAP_S:
+                step = rate * dt
+                speed = float(np.clip(speed, self._speed_setpoint - step,
+                                      self._speed_setpoint + step))
+        self._speed_setpoint = float(speed)
+        self._last_command_time = now
+
     def _publish_command(self):
-        self._last_published_speed = float(self.velocity_cmd)
+        self._track_speed_setpoint(float(self.velocity_cmd))
         msg = AckermannDriveStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = self.robot_frame
